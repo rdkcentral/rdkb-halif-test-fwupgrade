@@ -19,7 +19,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "vl_generic.h"
 #include "../dispatcher/include/vl_common.h"
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -36,9 +38,12 @@ static const struct component_route routes[] = {
 static void usage(const char *program)
 {
     printf("Usage: %s --component=NAME --socket=PATH "
-           "(--api=NAME [--FIELD=VALUE ...] [--json=JSON] | --list-apis)\n"
+           "(--api=NAME [--FIELD=VALUE ...] [--json=JSON] | --list-apis) "
+           "[--timeout=SECONDS]\n"
            "Components: fwupgrade.\n"
            "Magic and API selector are resolved internally.\n"
+           "--timeout=SECONDS (1-300, default 10) bounds connect and response waits;\n"
+           "raise it for long firmware operations such as download or install.\n"
            "Exit: 0 success, 1 HAL/transport failure, 2 invalid request.\n",
            program);
 }
@@ -67,13 +72,14 @@ static int append(unsigned char *request, size_t *used, const char *s)
 int main(int argc, char **argv)
 {
     const char *path = NULL, *component_name = NULL, *selector = NULL;
-    const char *api_name = NULL, *json = NULL;
+    const char *api_name = NULL, *json = NULL, *timeout_arg = NULL;
     const struct component_route *route = NULL;
     struct { const char *name; const char **value; } options[] = {
         {"--socket", &path},
         {"--component", &component_name},
         {"--api", &api_name},
-        {"--json", &json}
+        {"--json", &json},
+        {"--timeout", &timeout_arg}
     };
     unsigned char request[VL_MAX_PAYLOAD] = {VL_REQ_HAL, 0};
     unsigned char response[VL_MAX_PAYLOAD];
@@ -187,6 +193,19 @@ int main(int argc, char **argv)
                append(request, &used, api_name) < 0) {
         fprintf(stderr, "Request too large\n");
         return 2;
+    }
+    if (timeout_arg) {
+        char *end = NULL;
+        long seconds;
+        errno = 0;
+        seconds = strtol(timeout_arg, &end, 10);
+        if (errno || end == timeout_arg || *end ||
+            seconds < VL_MIN_TIMEOUT_MS / 1000 || seconds > VL_MAX_TIMEOUT_MS / 1000 ||
+            vl_set_timeout_ms((int)(seconds * 1000)) < 0) {
+            fprintf(stderr, "--timeout must be an integer number of seconds from %d to %d\n",
+                    VL_MIN_TIMEOUT_MS / 1000, VL_MAX_TIMEOUT_MS / 1000);
+            return 2;
+        }
     }
     fd = vl_connect(path);
     if (fd < 0) {

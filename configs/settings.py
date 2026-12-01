@@ -41,5 +41,9 @@ def create_component(controller_root):
         log=root / "logs/fwupgrade/backend.log",
         command_builder=execution.build_command, readiness=execution.responsive,
         startup=execution.startup, preflight=execution.preflight,
-        options={"selector": "--fwupgrade-api", "magic": 0x464c5631},
+        # sensitive_output maps an API name to the response fields that carry secrets
+        # (or "*" for every field except status), e.g. {"<api>": ["value"]}. Those fields
+        # are masked in events, console output and reports. No FWUpgrade API returns a
+        # credential today; declare any that does (e.g. a vendor HAL) here.
+        options={"selector": "--fwupgrade-api", "magic": 0x464c5631, "sensitive_output": {}},
     )

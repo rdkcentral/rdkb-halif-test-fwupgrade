@@ -25,18 +25,21 @@ The script is library-agnostic: it only uses the public fwupgrade_hal.h API and
 never assumes the defaults of the bundled stand-in HAL. Everything that depends
 on the library under test (a reachable download URL, filename and interface)
 comes from the ``download_fixture`` section of the profile, so a different
-libfwupgrade_hal.so is tested by editing the JSON only. Every state-changing test
-runs inside ``restore_fields`` (as in the platform tests), which snapshots the GET
-values and puts them back.
+libfwupgrade_hal.so is tested by editing the JSON only. Tests do not snapshot or
+restore the download URL/interface: the DUT starts with nothing configured (GET
+returns -1), so every test sets what it needs itself.
 """
 import json
-from contextlib import nullcontext
 
 import pytest
 
 from framework.core import selected_profile
 from framework.execution import (
-    assert_equal, field, restore_fields, run, run_reboot, text_field,
+    assert_equal, field, run, run_reboot, text_field,
+)
+from configs.long_timing import (
+    DOWNLOAD_CALL_TIMEOUT_SECONDS, answered, reboot_recovery as extended_recovery,
+    wait_for_download_completion,
 )
 from framework.reporting import emit
 
@@ -44,18 +47,30 @@ pytestmark = [pytest.mark.raft, pytest.mark.component("fwupgrade"), pytest.mark.
 
 COMPONENT = "fwupgrade"
 
+# Tests that use ``download_fixture`` run once per download interface. The label
+# is part of the test id, so ``-k wan`` / ``-k erouter`` (after the runner's
+# ``--``) selects one interface.
+DOWNLOAD_INTERFACES = (("wan", 0), ("erouter", 1))
+
+
+def pytest_generate_tests(metafunc):
+    if "download_fixture" in metafunc.fixturenames:
+        metafunc.parametrize(
+            "download_fixture",
+            [pytest.param(value, id=label) for label, value in DOWNLOAD_INTERFACES],
+            indirect=True)
+
 
 @pytest.fixture
 def download_fixture(request):
-    """Library-specific download settings from the selected profile."""
+    """Library-specific download URL/filename from the profile, plus the
+    interface (0 = WAN, 1 = erouter) this test instance runs on."""
     fixture = selected_profile(request.config, COMPONENT).get("download_fixture")
     if (not isinstance(fixture, dict)
             or any(not isinstance(fixture.get(key), str) or not fixture[key]
-                   for key in ("url", "filename"))
-            or fixture.get("interface") not in (0, 1)):
-        raise pytest.UsageError(
-            "Profile requires download_fixture {url, filename, interface 0|1}")
-    return fixture
+                   for key in ("url", "filename"))):
+        raise pytest.UsageError("Profile requires download_fixture {url, filename}")
+    return {**fixture, "interface": request.param}
 
 
 @pytest.fixture
@@ -71,8 +86,7 @@ def reboot_recovery(request):
 def factory_reset_recovery(request):
     """Optional 'factory_reset_recovery' profile section: DUT reprovisioning hooks.
 
-    A factory reset can wipe network/SSH settings or the dispatcher, which restoring
-    fields cannot undo. host_command (test host) and dut_command (DUT) bring management
+    A factory reset can wipe network/SSH settings or the dispatcher. host_command (test host) and dut_command (DUT) bring management
     access and the backend back; see execution.run_reboot. Defaults to no hooks.
     """
     section = selected_profile(request.config, COMPONENT).get("factory_reset_recovery", {})
@@ -98,28 +112,29 @@ def _json(**fields):
 # Documented fwupgrade_hal_get_download_status domain: 0 not started, 1-99
 # progress, 100 complete, 400-407 and 500 failures.
 _DOWNLOAD_STATUS_DOMAIN = {0, *range(1, 101), *range(400, 408), 500}
-# Set once any download has been issued in this run; the HAL contract does not
-# say configuration resets progress, so "not started" can only be assumed before.
-_download_issued = False
 
 
-def _hal(raft_env, api, payload=None, *, output_pointer=None, parameters=None):
-    global _download_issued
-    if api in ("download", "download_install"):
-        _download_issued = True
+def _hal(raft_env, api, payload=None, *, output_pointer=None, parameters=None,
+         timeout_seconds=None):
     return run(COMPONENT, raft_env, f"fwupgrade_hal_{api}", payload,
-               output_pointer=output_pointer, parameters=parameters)
+               output_pointer=output_pointer, parameters=parameters,
+               timeout_seconds=timeout_seconds)
 
 
-def _hal_reboot(raft_env, api, recovery, payload=None, reprovision=None):
+def _hal_reboot(raft_env, api, recovery, payload=None, reprovision=None,
+                timeout_seconds=None):
     """Call an API that reboots a real DUT and wait for the backend to come back.
 
-    Cleanup (restore_fields) and later tests run only after this returns, so they
+    Later tests run only after this returns, so they
     never talk to a DUT that is still rebooting. See execution.run_reboot. Pass
     reprovision (factory_reset_recovery) for destructive resets.
+
+    The recovery window is the extended one from configs/long_timing.py: a reboot
+    (and a download still running after the call's own wait) is slow on a real DUT.
     """
     return run_reboot(COMPONENT, raft_env, f"fwupgrade_hal_{api}", payload,
-                      recovery=recovery, reprovision=reprovision)
+                      recovery=extended_recovery(recovery), reprovision=reprovision,
+                      timeout_seconds=timeout_seconds)
 
 
 def _precondition(raft_env, api, payload=None, **kwargs):
@@ -127,6 +142,34 @@ def _precondition(raft_env, api, payload=None, **kwargs):
     assert_equal(field(result["output"], "status"), 0, f"precondition {api}",
                  f"precondition failed: {api}")
     return result
+
+
+def _download(raft_env):
+    """Call download from the test with the largest per-call wait.
+
+    A real download takes about 10 minutes, longer than one CLI call may wait, so the
+    call may come back unanswered while the DUT is still downloading; see
+    _finish_download. The wait values live in configs/long_timing.py.
+    """
+    return _hal(raft_env, "download", timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+
+
+def _finish_download(raft_env, result):
+    """If the download call was unanswered, wait for the download to complete."""
+    if not answered(result):
+        emit("DOWNLOAD", "download call not answered within its wait; the download "
+             "continues on the DUT, polling get_download_status", "waiting")
+        wait_for_download_completion(COMPONENT, raft_env)
+
+
+def _precondition_download(raft_env):
+    """Download as a precondition: status 0 from the call, or completed after waiting."""
+    result = _download(raft_env)
+    if answered(result):
+        assert_equal(field(result["output"], "status"), 0, "precondition download",
+                     "precondition failed: download")
+    else:
+        _finish_download(raft_env, result)
 
 
 def _configure_download(raft_env, fixture):
@@ -156,7 +199,9 @@ def _verify_reboot(result, case_type, expected_status, context):
     read; run_reboot has already proven the reboot (boot id changed) and the recovery
     of the backend, so only the reboot itself is recorded.
     """
-    if result["response_lost"]:
+    # An unanswered call (CLI wait expired during a long download/install, or the
+    # session dropped by the reboot) counts only if the boot id proves a reboot.
+    if result["response_lost"] or (not answered(result) and result.get("rebooted")):
         emit("REBOOT", f"{case_type}: {context}; response lost to the reboot, HAL status "
              "not observable (DUT reboot and backend recovery verified)", "complete")
         assert_equal(expected_status, 0, "reboot only follows a successful request",
@@ -168,23 +213,6 @@ def _verify_reboot(result, case_type, expected_status, context):
 def _pointer(selector):
     assert selector in ("DEFAULT", "NULL"), f"Unsupported pointer selector: {selector}"
     return None if selector == "DEFAULT" else selector
-
-
-# Restore blocks: same restore_fields mechanism as the platform tests. The
-# interface is an integer; URL and filename are text (text_fields).
-INTERFACE_FIELDS = dict(
-    get_api="fwupgrade_hal_get_download_interface",
-    set_api="fwupgrade_hal_set_download_interface",
-    fields={"interface": "interface"},
-    restore_as_json=True,
-)
-URL_FIELDS = dict(
-    get_api="fwupgrade_hal_get_download_url",
-    set_api="fwupgrade_hal_set_download_url",
-    fields={},
-    text_fields={"url": "url", "filename": "filename"},
-    restore_as_json=True,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -202,16 +230,15 @@ def test_01_fwupgrade_set_download_url(
     raft_env, api_name, case_type, url, filename, expected_status,
 ):
     """Validate download URL SET using cases from the selected JSON profile."""
-    with restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        url, filename = _expand(url), _expand(filename)
-        result = run(COMPONENT, raft_env, api_name, _json(url=url, filename=filename))
-        _verify(result, case_type, expected_status,
-                f"url={url!r:.60}, filename={filename!r:.60}")
-        if expected_status == 0:
-            # Read back what was just configured; no assumption on defaults.
-            stored = _precondition(raft_env, "get_download_url")["output"]
-            assert_equal(text_field(stored, "url"), url, "stored URL")
-            assert_equal(text_field(stored, "filename"), filename, "stored filename")
+    url, filename = _expand(url), _expand(filename)
+    result = run(COMPONENT, raft_env, api_name, _json(url=url, filename=filename))
+    _verify(result, case_type, expected_status,
+            f"url={url!r:.60}, filename={filename!r:.60}")
+    if expected_status == 0:
+        # Read back what was just configured; no assumption on defaults.
+        stored = _precondition(raft_env, "get_download_url")["output"]
+        assert_equal(text_field(stored, "url"), url, "stored URL")
+        assert_equal(text_field(stored, "filename"), filename, "stored filename")
 
 
 @pytest.mark.feature(name="download_url")
@@ -233,7 +260,7 @@ def test_02_fwupgrade_get_download_url(
     if _pointer(filename_pointer):
         nulls.append("NULL_FILENAME")
     assert len(nulls) <= 1, "The CLI can NULL only one output pointer per call"
-    # GET is read-only: no snapshot, precondition SET or restore is needed. The
+    # GET is read-only: no precondition SET is needed. The
     # valid case only checks that the call succeeds and returns a URL and filename.
     result = run(COMPONENT, raft_env, api_name,
                  output_pointer=nulls[0] if nulls else None)
@@ -267,9 +294,8 @@ def test_02_fwupgrade_get_download_url(
 def test_03_fwupgrade_set_download_interface(
     raft_env, case_type, interface, expected_status,
 ):
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS):
-        result = _hal(raft_env, "set_download_interface", _json(interface=interface))
-        _verify(result, case_type, expected_status, f"interface={interface}")
+    result = _hal(raft_env, "set_download_interface", _json(interface=interface))
+    _verify(result, case_type, expected_status, f"interface={interface}")
 
 
 @pytest.mark.feature(name="download_interface")
@@ -287,7 +313,7 @@ def test_03_fwupgrade_set_download_interface(
 def test_04_fwupgrade_get_download_interface(
     raft_env, case_type, output_pointer, expected_status,
 ):
-    # GET is read-only: no snapshot, precondition SET or restore is needed. The
+    # GET is read-only: no precondition SET is needed. The
     # valid case only checks that the call succeeds and returns an interface value.
     result = _hal(raft_env, "get_download_interface",
                   output_pointer=_pointer(output_pointer))
@@ -307,12 +333,15 @@ def test_04_fwupgrade_get_download_interface(
     ],
 )
 def test_05_fwupgrade_download(raft_env, download_fixture, case_type, expected_status):
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS), \
-            restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        # Valid URL, filename and interface configured before the download.
-        _configure_download(raft_env, download_fixture)
-        result = _hal(raft_env, "download")
+    # Valid URL, filename and interface configured before the download.
+    _configure_download(raft_env, download_fixture)
+    result = _download(raft_env)
+    if answered(result):
         _verify(result, case_type, expected_status, "download after configuration")
+    else:
+        # The CLI wait expired while the download was still running on the DUT;
+        # the case passes once get_download_status reports completion (100).
+        _finish_download(raft_env, result)
 
 
 @pytest.mark.feature(name="download")
@@ -327,20 +356,14 @@ def test_05_fwupgrade_download(raft_env, download_fixture, case_type, expected_s
 def test_06_fwupgrade_get_download_status(
     raft_env, download_fixture, case_type, expected_status,
 ):
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS), \
-            restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        _configure_download(raft_env, download_fixture)
-        result = _hal(raft_env, "get_download_status")
-        _verify(result, case_type, expected_status, "query before download start")
-        status = field(result["output"], "download_status")
-        if _download_issued:
-            # An earlier download (e.g. test_05) may legitimately leave progress
-            # retained; the HAL contract does not require configuration to reset it.
-            assert status in _DOWNLOAD_STATUS_DOMAIN, (
-                f"download status {status} is outside the documented domain")
-        else:
-            # Excel row 17: no download issued in this run, so expect 0.
-            assert_equal(status, 0, "download status before download start")
+    _configure_download(raft_env, download_fixture)
+    result = _hal(raft_env, "get_download_status")
+    _verify(result, case_type, expected_status, "query before download start")
+    status = field(result["output"], "download_status")
+    # The DUT may retain progress from an earlier run or test, so only the
+    # documented status domain can be validated here.
+    assert status in _DOWNLOAD_STATUS_DOMAIN, (
+        f"download status {status} is outside the documented domain")
 
 
 @pytest.mark.feature(name="reboot")
@@ -360,22 +383,20 @@ def test_07_fwupgrade_reboot_ready(
 ):
     if expected_status != 0:
         # NULL pValue is rejected before the upgrade state is looked at, so no
-        # configuration or download is needed and nothing has to be restored.
+        # configuration or download is needed.
         result = _hal(raft_env, "reboot_ready", output_pointer=_pointer(output_pointer))
         _verify(result, case_type, expected_status, f"output_pointer={output_pointer}")
         return
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS), \
-            restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        # Reboot readiness is reported after a completed download/installation.
-        # pValue 1 = ready for reboot after a successful firmware update
-        # (2 = not ready for reboot, e.g. download in progress: L2 scope).
-        _configure_download(raft_env, download_fixture)
-        _precondition(raft_env, "download")
-        result = _hal(raft_env, "reboot_ready", output_pointer=_pointer(output_pointer))
-        _verify(result, case_type, expected_status, f"output_pointer={output_pointer}")
-        assert_equal(field(result["output"], "reboot_ready"), 1,
-                     "reboot_ready after successful download",
-                     "pValue must be 1 (ready to reboot) after download and install")
+    # Reboot readiness is reported after a completed download/installation.
+    # pValue 1 = ready for reboot after a successful firmware update
+    # (2 = not ready for reboot, e.g. download in progress: L2 scope).
+    _configure_download(raft_env, download_fixture)
+    _precondition_download(raft_env)
+    result = _hal(raft_env, "reboot_ready", output_pointer=_pointer(output_pointer))
+    _verify(result, case_type, expected_status, f"output_pointer={output_pointer}")
+    assert_equal(field(result["output"], "reboot_ready"), 1,
+                 "reboot_ready after successful download",
+                 "pValue must be 1 (ready to reboot) after download and install")
 
 
 @pytest.mark.feature(name="reboot")
@@ -390,18 +411,16 @@ def test_07_fwupgrade_reboot_ready(
 def test_08_fwupgrade_download_reboot_now(
     raft_env, download_fixture, reboot_recovery, case_type, expected_status,
 ):
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS), \
-            restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        # Reboot request after a successful upgrade.
-        _configure_download(raft_env, download_fixture)
-        _precondition(raft_env, "download")
-        ready = _precondition(raft_env, "reboot_ready")
-        assert_equal(field(ready["output"], "reboot_ready"), 1,
-                     "precondition reboot_ready", "system must be ready (1) to reboot")
-        # A real HAL reboots the DUT here. Wait for the backend to return before
-        # the restore_fields cleanup below (and any later test) uses it.
-        result = _hal_reboot(raft_env, "download_reboot_now", reboot_recovery)
-        _verify_reboot(result, case_type, expected_status, "reboot after successful upgrade")
+    # Reboot request after a successful upgrade.
+    _configure_download(raft_env, download_fixture)
+    _precondition_download(raft_env)
+    ready = _precondition(raft_env, "reboot_ready")
+    assert_equal(field(ready["output"], "reboot_ready"), 1,
+                 "precondition reboot_ready", "system must be ready (1) to reboot")
+    # A real HAL reboots the DUT here. Wait for the backend to return before
+    # any later test uses it.
+    result = _hal_reboot(raft_env, "download_reboot_now", reboot_recovery)
+    _verify_reboot(result, case_type, expected_status, "reboot after successful upgrade")
 
 
 @pytest.mark.feature(name="factory_reset")
@@ -417,19 +436,18 @@ def test_09_fwupgrade_update_and_factoryreset(
     raft_env, download_fixture, reboot_recovery, factory_reset_recovery, case_type,
     expected_status,
 ):
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS), \
-            restore_fields(COMPONENT, raft_env, **URL_FIELDS):
-        # The API takes no input (no URL, filename, interface or image): it
-        # updates from the download configured on the DUT. Configure the URL and
-        # then the interface first (HAL spec order) so the test does not depend
-        # on the library's defaults; both are restored afterwards.
-        _configure_download(raft_env, download_fixture)
-        # A successful factory reset can wipe network/SSH settings or the dispatcher.
-        # Recover and reprovision the DUT (factory_reset_recovery hooks) before the
-        # URL/interface restore above runs and before any later test starts.
-        result = _hal_reboot(raft_env, "update_and_factoryreset", reboot_recovery,
-                             reprovision=factory_reset_recovery)
-        _verify_reboot(result, case_type, expected_status, "update and factory reset")
+    # The API takes no input (no URL, filename, interface or image): it
+    # updates from the download configured on the DUT. Configure the URL and
+    # then the interface first (HAL spec order) so the test does not depend
+    # on the library's defaults.
+    _configure_download(raft_env, download_fixture)
+    # A successful factory reset can wipe network/SSH settings or the dispatcher.
+    # Recover and reprovision the DUT (factory_reset_recovery hooks) before any
+    # later test starts.
+    result = _hal_reboot(raft_env, "update_and_factoryreset", reboot_recovery,
+                         reprovision=factory_reset_recovery,
+                         timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+    _verify_reboot(result, case_type, expected_status, "update and factory reset")
 
 
 # ---------------------------------------------------------------------------
@@ -451,18 +469,18 @@ def test_10_fwupgrade_download_install(
     Every outcome (including an unreachable server) is driven by the URL in the
     profile; no mock failure injection is used, so a real library works as-is.
     """
-    with restore_fields(COMPONENT, raft_env, **INTERFACE_FIELDS):
-        # The URL is the API's only input, so set_download_url is not needed (and
-        # the configured download URL is left untouched). The API has no
-        # interface parameter, so set the interface first; it is restored after.
-        _precondition(raft_env, "set_download_interface",
-                      _json(interface=download_fixture["interface"]))
-        url = _expand(url)
-        if expected_status == 0:
-            # A successful install may reboot a real DUT; rejected installs never do.
-            result = run_reboot(COMPONENT, raft_env, api_name, _json(url=url),
-                                recovery=reboot_recovery)
-            _verify_reboot(result, case_type, expected_status, f"url={url!r:.60}")
-        else:
-            result = run(COMPONENT, raft_env, api_name, _json(url=url))
-            _verify(result, case_type, expected_status, f"url={url!r:.60}")
+    # The URL is the API's only input, so set_download_url is not needed (and
+    # the configured download URL is left untouched). The API has no
+    # interface parameter, so set the interface first.
+    _precondition(raft_env, "set_download_interface",
+                  _json(interface=download_fixture["interface"]))
+    url = _expand(url)
+    if expected_status == 0:
+        # A successful install may reboot a real DUT; rejected installs never do.
+        result = run_reboot(COMPONENT, raft_env, api_name, _json(url=url),
+                            recovery=extended_recovery(reboot_recovery),
+                            timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+        _verify_reboot(result, case_type, expected_status, f"url={url!r:.60}")
+    else:
+        result = run(COMPONENT, raft_env, api_name, _json(url=url))
+        _verify(result, case_type, expected_status, f"url={url!r:.60}")

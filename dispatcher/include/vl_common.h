@@ -23,6 +23,7 @@
 
 #define FWUPGRADE_VL_MAGIC UINT32_C(0x464c5631) /* "FLV1": FWUpgrade VL, protocol version 1 */
 #define FWUPGRADE_VL_MAX_PAYLOAD 8192U
+/* Default transport deadline; vl_cli --timeout=SECONDS (1..300) overrides it per call. */
 #define FWUPGRADE_VL_TIMEOUT_MS 10000
 /* Used when FWUPGRADE_VL_SOCKET_PATH is unset/empty and --socket is omitted. */
 #define FWUPGRADE_VL_DEFAULT_SOCKET_PATH "/tmp/fwupgrade_vl-run.sock"

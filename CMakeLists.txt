@@ -27,7 +27,7 @@ target_include_directories(vl_transport PUBLIC cli)
 target_compile_options(vl_transport PRIVATE -Wall -Wextra -g)
 file(RELATIVE_PATH VL_LIBDIR_FROM_BINDIR
     "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
-add_executable(vl_cli cli/vl_cli.c)
+add_executable(vl_cli cli/fwupgrade_vl_cli.c)
 target_link_libraries(vl_cli PRIVATE vl_transport)
 target_compile_options(vl_cli PRIVATE -Wall -Wextra -g)
 install(TARGETS vl_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -75,8 +75,8 @@ foreach(component fwupgrade)
         target_compile_options(${component}_hal PRIVATE -Wall -Wextra -g)
     endif()
     add_executable(${component}_vl
-        dispatcher/src/vl_main.c dispatcher/src/vl_server.c
-        ${component_dir}/src/component.c ${component_dir}/src/${component}hal_apis.c)
+        dispatcher/src/fwupgrade_vl_main.c dispatcher/src/vl_server.c
+        ${component_dir}/src/${component}hal_apis.c)
     target_compile_definitions(${component}_vl PRIVATE VL_SERVER)
     target_compile_options(${component}_vl PRIVATE -Wall -Wextra -g)
     target_link_libraries(${component}_vl PRIVATE vl_transport ${component}_hal ${COMMON_LIB})

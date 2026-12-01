@@ -1,9 +1,8 @@
 {
   "profile_name": "fwupgrade_dynamic",
   "download_fixture": {
-    "url": "https://fwserver/firmware/download_image.wic",
-    "filename": "download_image.wic",
-    "interface": 1
+    "url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images",
+    "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"
   },
   "l2_timing": {
     "download_call_timeout_seconds": 120,
@@ -11,6 +10,17 @@
     "poll_interval_seconds": 2,
     "failure_status_timeout_seconds": 60,
     "in_progress_timeout_seconds": 60
+  },
+  "reboot_recovery": {
+    "settle_seconds": 5,
+    "timeout_seconds": 300,
+    "poll_interval_seconds": 5
+  },
+  "factory_reset_recovery": {
+    "host_command": "",
+    "dut_command": "",
+    "command_timeout_seconds": 60,
+    "backend_grace_seconds": 30
   },
   "l2_scenarios": {
     "invalid_url_format": {"url": "https:///image.wic", "filename": "image.wic"},
@@ -28,18 +38,18 @@
     "columns": ["url", "filename"],
     "valid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": "https://fwserver/firmware/new_image.wic", "filename": "new_image.wic"}}
+        {"Case_ID": 1, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}}
       ],
       "expected_status": 0
     },
     "invalid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": null, "filename": "image.wic"}},
-        {"Case_ID": 2, "parameters": {"url": "https://fwserver/image.wic", "filename": null}},
-        {"Case_ID": 3, "parameters": {"url": "", "filename": "image.wic"}},
-        {"Case_ID": 4, "parameters": {"url": "https://fwserver/image.wic", "filename": ""}},
-        {"Case_ID": 5, "parameters": {"url": "@repeat:u:1025", "filename": "image.wic"}},
-        {"Case_ID": 6, "parameters": {"url": "https://fwserver/image.wic", "filename": "@repeat:f:256"}}
+        {"Case_ID": 1, "parameters": {"url": null, "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
+        {"Case_ID": 2, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": null}},
+        {"Case_ID": 3, "parameters": {"url": "", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
+        {"Case_ID": 4, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": ""}},
+        {"Case_ID": 5, "parameters": {"url": "@repeat:u:1025", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
+        {"Case_ID": 6, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": "@repeat:f:256"}}
       ],
       "expected_status": -1
     }
@@ -64,7 +74,7 @@
     "columns": ["url"],
     "valid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": "https://fwserver/image.wic"}}
+        {"Case_ID": 1, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images"}}
       ],
       "expected_status": 0
     },

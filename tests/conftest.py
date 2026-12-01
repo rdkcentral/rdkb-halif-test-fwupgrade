@@ -14,11 +14,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bootstrap shared pytest support and discovered component extensions."""
+"""Bootstrap shared pytest support and registered component extensions."""
 from framework.configuration import configure, create_settings
 
 _settings = configure(create_settings())
-pytest_plugins = ["framework.core"] + [
+pytest_plugins = ["framework.core"] + list(dict.fromkeys(
     component.pytest_plugin for component in _settings.components.values()
     if component.pytest_plugin
-]
+))
