@@ -56,6 +56,8 @@ REBOOT_RECOVERY_SECONDS = {
 
 _API_STATUS = re.compile(r"(?m)^status:[ \t]*(-?\d+)[ \t]*\r?$")
 _DOWNLOAD_STATUS = re.compile(r"(?m)^download_status:[ \t]*(-?\d+)[ \t]*\r?$")
+# perror("VL exchange") text when the CLI's --timeout expires while exchanging frames.
+_EXCHANGE_TIMEOUT = re.compile(r"(?m)^VL exchange:.*timed out")
 # Documented get_download_status values.
 DOWNLOAD_COMPLETE = 100
 DOWNLOAD_FAILED = {*range(400, 408), 500}
@@ -81,6 +83,21 @@ def reboot_recovery(profile_recovery=None):
 def answered(result):
     """True when the CLI returned a framed HAL response (an API status line exists)."""
     return _API_STATUS.search(result["output"]) is not None
+
+
+def request_timed_out(result):
+    """True only when the CLI sent the request and then timed out waiting for the reply.
+
+    fwupgrade_vl_cli distinguishes the two transport failures by message and exit code 1:
+    "Connect to VL: <reason>" means the request never reached the dispatcher (so nothing
+    may be inferred about a download), while "VL exchange: ...timed out" means the
+    request exchange started and the CLI's own --timeout expired before the framed
+    response arrived (the HAL call is still running on the single-threaded dispatcher).
+    Only the latter justifies polling get_download_status.
+    """
+    if answered(result) or result.get("returncode") != 1:
+        return False
+    return _EXCHANGE_TIMEOUT.search(result["output"]) is not None
 
 
 def wait_for_download_completion(component, raft_env, *,
@@ -124,3 +141,4 @@ def wait_for_download_completion(component, raft_env, *,
         else:
             emit("DOWNLOAD", "download still running (status poll queued behind it); "
                  "waiting", "waiting")
+

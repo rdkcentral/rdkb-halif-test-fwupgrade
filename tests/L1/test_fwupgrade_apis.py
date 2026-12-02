@@ -39,7 +39,7 @@ from framework.execution import (
 )
 from configs.long_timing import (
     DOWNLOAD_CALL_TIMEOUT_SECONDS, answered, reboot_recovery as extended_recovery,
-    wait_for_download_completion,
+    request_timed_out, wait_for_download_completion,
 )
 from framework.reporting import emit
 
@@ -61,16 +61,21 @@ def pytest_generate_tests(metafunc):
             indirect=True)
 
 
-@pytest.fixture
-def download_fixture(request):
-    """Library-specific download URL/filename from the profile, plus the
-    interface (0 = WAN, 1 = erouter) this test instance runs on."""
-    fixture = selected_profile(request.config, COMPONENT).get("download_fixture")
+def _download_target(config):
+    """Library-specific download URL/filename from the profile's download_fixture."""
+    fixture = selected_profile(config, COMPONENT).get("download_fixture")
     if (not isinstance(fixture, dict)
             or any(not isinstance(fixture.get(key), str) or not fixture[key]
                    for key in ("url", "filename"))):
         raise pytest.UsageError("Profile requires download_fixture {url, filename}")
-    return {**fixture, "interface": request.param}
+    return fixture
+
+
+@pytest.fixture
+def download_fixture(request):
+    """Library-specific download URL/filename from the profile, plus the
+    interface (0 = WAN, 1 = erouter) this test instance runs on."""
+    return {**_download_target(request.config), "interface": request.param}
 
 
 @pytest.fixture
@@ -155,11 +160,22 @@ def _download(raft_env):
 
 
 def _finish_download(raft_env, result):
-    """If the download call was unanswered, wait for the download to complete."""
-    if not answered(result):
-        emit("DOWNLOAD", "download call not answered within its wait; the download "
-             "continues on the DUT, polling get_download_status", "waiting")
-        wait_for_download_completion(COMPONENT, raft_env)
+    """If the download call timed out waiting for its response, wait for completion.
+
+    Polling is allowed only when the CLI reports that it sent the request and its own
+    wait expired (request_timed_out). Any other unanswered outcome, such as a connect
+    failure, means the request may never have reached the HAL, so a retained
+    download_status of 100 from an earlier run must not satisfy the test.
+    """
+    if answered(result):
+        return
+    assert request_timed_out(result), (
+        "download call was not answered and the CLI did not report a response timeout "
+        f"(exit={result.get('returncode')}); the request may not have reached the HAL: "
+        f"{result['output'].strip()[:200]!r}")
+    emit("DOWNLOAD", "download request sent but its response timed out; the download "
+         "continues on the DUT, polling get_download_status", "waiting")
+    wait_for_download_completion(COMPONENT, raft_env)
 
 
 def _precondition_download(raft_env):
@@ -249,7 +265,7 @@ def test_01_fwupgrade_set_download_url(
     expected={"expected_status": "expected_status"},
 )
 def test_02_fwupgrade_get_download_url(
-    raft_env, api_name, case_type, url_pointer, filename_pointer, expected_status,
+    request, raft_env, api_name, case_type, url_pointer, filename_pointer, expected_status,
 ):
     """Validate download URL GET using cases from the selected JSON profile."""
     # The CLI adapter nulls one output pointer per call: NULL = pUrl,
@@ -260,16 +276,24 @@ def test_02_fwupgrade_get_download_url(
     if _pointer(filename_pointer):
         nulls.append("NULL_FILENAME")
     assert len(nulls) <= 1, "The CLI can NULL only one output pointer per call"
-    # GET is read-only: no precondition SET is needed. The
-    # valid case only checks that the call succeeds and returns a URL and filename.
+    target = None
+    if expected_status == 0:
+        # A fresh DUT has no download URL configured (GET returns -1), so the valid
+        # case sets the profile's URL and filename itself and does not depend on
+        # test_01 having run. The NULL-pointer cases are rejected before any state is
+        # read, so they need no setup.
+        target = _download_target(request.config)
+        _precondition(raft_env, "set_download_url",
+                      _json(url=target["url"], filename=target["filename"]))
     result = run(COMPONENT, raft_env, api_name,
                  output_pointer=nulls[0] if nulls else None)
     _verify(result, case_type, expected_status,
             f"pUrl={url_pointer}, pFilename={filename_pointer}")
     if expected_status == 0:
         # text_field asserts exactly one such field is present in the response.
-        text_field(result["output"], "url")
-        text_field(result["output"], "filename")
+        assert_equal(text_field(result["output"], "url"), target["url"], "stored URL")
+        assert_equal(text_field(result["output"], "filename"), target["filename"],
+                     "stored filename")
 
 
 # ---------------------------------------------------------------------------
@@ -313,14 +337,18 @@ def test_03_fwupgrade_set_download_interface(
 def test_04_fwupgrade_get_download_interface(
     raft_env, case_type, output_pointer, expected_status,
 ):
-    # GET is read-only: no precondition SET is needed. The
-    # valid case only checks that the call succeeds and returns an interface value.
+    interface = 0
+    if expected_status == 0:
+        # A fresh DUT has no interface configured (GET returns -1), so the valid case
+        # sets one itself and does not depend on test_03 having run. The NULL-pointer
+        # case is rejected before any state is read, so it needs no setup.
+        _precondition(raft_env, "set_download_interface", _json(interface=interface))
     result = _hal(raft_env, "get_download_interface",
                   output_pointer=_pointer(output_pointer))
     _verify(result, case_type, expected_status, f"output_pointer={output_pointer}")
     if expected_status == 0:
         # field() asserts exactly one integer interface field is in the response.
-        field(result["output"], "interface")
+        assert_equal(field(result["output"], "interface"), interface, "stored interface")
 
 
 @pytest.mark.feature(name="download")
@@ -482,5 +510,11 @@ def test_10_fwupgrade_download_install(
                             timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
         _verify_reboot(result, case_type, expected_status, f"url={url!r:.60}")
     else:
-        result = run(COMPONENT, raft_env, api_name, _json(url=url))
+        # Rejected installs never reboot, but an unreachable server only fails after the
+        # HAL's own network timeout, which can exceed the CLI's default 10 s while the
+        # synchronous install occupies the dispatcher. Use the extended per-call wait so
+        # the expected status -1 is observed instead of a CLI disconnect.
+        result = run(COMPONENT, raft_env, api_name, _json(url=url),
+                     timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
         _verify(result, case_type, expected_status, f"url={url!r:.60}")
+
