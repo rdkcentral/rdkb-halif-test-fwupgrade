@@ -90,7 +90,10 @@ REBOOT_RECOVERY_SECONDS = {
 
 _API_STATUS = re.compile(r"(?m)^status:[ \t]*(-?\d+)[ \t]*\r?$")
 _DOWNLOAD_STATUS = re.compile(r"(?m)^download_status:[ \t]*(-?\d+)[ \t]*\r?$")
-# perror("VL exchange") text when the CLI's --timeout expires while exchanging frames.
+# perror("VL exchange") text when the CLI's --timeout expires while waiting for the
+# response to a request that was already sent. Send failures (including a timeout
+# awaiting the header ACK) are reported separately as "VL request: ..." and must never
+# match, because the request may not have reached the dispatcher.
 _EXCHANGE_TIMEOUT = re.compile(r"(?m)^VL exchange:.*timed out")
 # Documented get_download_status values.
 DOWNLOAD_COMPLETE = 100
@@ -123,11 +126,11 @@ def request_timed_out(result):
     """True only when the CLI sent the request and then timed out waiting for the reply.
 
     fwupgrade_vl_cli distinguishes the two transport failures by message and exit code 1:
-    "Connect to VL: <reason>" means the request never reached the dispatcher (so nothing
-    may be inferred about a download), while "VL exchange: ...timed out" means the
-    request exchange started and the CLI's own --timeout expired before the framed
-    response arrived (the HAL call is still running on the single-threaded dispatcher).
-    Only the latter justifies polling get_download_status.
+    "Connect to VL: <reason>" and "VL request: <reason>" mean the request may never have
+    reached the dispatcher (so nothing may be inferred about a download), while
+    "VL exchange: ...timed out" means the request was sent and the CLI's own --timeout
+    expired before the framed response arrived (the HAL call is still running on the
+    single-threaded dispatcher). Only the latter justifies polling get_download_status.
     """
     if answered(result) or result.get("returncode") != 1:
         return False
