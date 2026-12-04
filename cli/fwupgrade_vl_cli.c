@@ -213,8 +213,12 @@ int main(int argc, char **argv)
         return 1;
     }
     if (vl_send_frame(fd, magic, VL_MSG_REQUEST, request,
-                              (uint32_t)used + 1) < 0 ||
-        vl_recv_frame(fd, magic, VL_MSG_RESPONSE, response,
+                              (uint32_t)used + 1) < 0) {
+        perror("VL request");
+        close(fd);
+        return 1;
+    }
+    if (vl_recv_frame(fd, magic, VL_MSG_RESPONSE, response,
                               sizeof(response), &size) < 0) {
         perror("VL exchange");
         close(fd);

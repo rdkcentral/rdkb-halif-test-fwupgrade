@@ -6,7 +6,7 @@
   },
   "l2_timing": {
     "download_call_timeout_seconds": 120,
-    "completion_timeout_seconds": 600,
+    "completion_timeout_seconds": 1200,
     "poll_interval_seconds": 2,
     "failure_status_timeout_seconds": 60,
     "in_progress_timeout_seconds": 60
@@ -92,3 +92,4 @@
     }
   }
 }
+
