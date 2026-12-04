@@ -700,12 +700,26 @@ def _run_failure_scenario(raft_env, timing, scenario, interface, expected_status
         after(state)
 
 
+# Real VL API each scenario exercises. The framework checks the hal_case 'api' against
+# the APIs listed by the deployed VL, so it must be a real API, not a scenario name.
+SCENARIO_API = {
+    "reboot_ready_after_download": "fwupgrade_hal_reboot_ready",
+    "reboot_ready_during_download": "fwupgrade_hal_reboot_ready",
+    "activate_upgraded_firmware": "fwupgrade_hal_download_reboot_now",
+    "repeated_reboot_requests": "fwupgrade_hal_download_reboot_now",
+    "update_and_factoryreset": "fwupgrade_hal_update_and_factoryreset",
+    "download_install": "fwupgrade_hal_download_install",
+}
+DEFAULT_SCENARIO_API = "fwupgrade_hal_download"
+
+
 def _rows(rows, scenario, case_type):
     return [
         pytest.param(
             interface, id=f"row{row:02d}-{label}",
-            marks=pytest.mark.hal_case(api=f"fwupgrade_l2_{scenario}_{label}",
-                                       case_type=case_type, case_id=1))
+            marks=pytest.mark.hal_case(api=SCENARIO_API.get(scenario, DEFAULT_SCENARIO_API),
+                                       case_type=case_type, case_id=1,
+                                       scenario=f"{scenario}_{label}"))
         for row, label, interface in rows
     ]
 
