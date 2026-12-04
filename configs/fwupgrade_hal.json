@@ -1,8 +1,8 @@
 {
   "profile_name": "fwupgrade_dynamic",
   "download_fixture": {
-    "url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images",
-    "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"
+    "url": "https://rdkbuilds.duckdns.org/builds/",
+    "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"
   },
   "l2_timing": {
     "download_call_timeout_seconds": 120,
@@ -38,18 +38,18 @@
     "columns": ["url", "filename"],
     "valid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}}
+        {"Case_ID": 1, "parameters": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"}}
       ],
       "expected_status": 0
     },
     "invalid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": null, "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
-        {"Case_ID": 2, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": null}},
-        {"Case_ID": 3, "parameters": {"url": "", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
-        {"Case_ID": 4, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": ""}},
-        {"Case_ID": 5, "parameters": {"url": "@repeat:u:1025", "filename": "SCER11BEL_DEV_26Q4_sprint_20261119231756sdy_NG.bin"}},
-        {"Case_ID": 6, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images", "filename": "@repeat:f:256"}}
+        {"Case_ID": 1, "parameters": {"url": null, "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"}},
+        {"Case_ID": 2, "parameters": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": null}},
+        {"Case_ID": 3, "parameters": {"url": "", "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"}},
+        {"Case_ID": 4, "parameters": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": ""}},
+        {"Case_ID": 5, "parameters": {"url": "@repeat:u:1025", "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"}},
+        {"Case_ID": 6, "parameters": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "@repeat:f:256"}}
       ],
       "expected_status": -1
     }
@@ -74,7 +74,7 @@
     "columns": ["url"],
     "valid": {
       "cases": [
-        {"Case_ID": 1, "parameters": {"url": "https://dac15cdlserver.ae.ccp.xcal.tv/Images"}}
+        {"Case_ID": 1, "parameters": {"url": "https://rdkbuilds.duckdns.org/builds/"}}
       ],
       "expected_status": 0
     },

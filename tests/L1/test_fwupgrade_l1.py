@@ -33,15 +33,15 @@ import json
 
 import pytest
 
-from framework.core import selected_profile
-from framework.execution import (
+from framework.core.core import selected_profile
+from framework.raft.execution import (
     assert_equal, field, run, run_reboot, text_field,
 )
-from configs.long_timing import (
+from configs.fwupgrade_settings import (
     DOWNLOAD_CALL_TIMEOUT_SECONDS, answered, reboot_recovery as extended_recovery,
     request_timed_out, wait_for_download_completion,
 )
-from framework.reporting import emit
+from framework.reports.reporting import emit
 
 pytestmark = [pytest.mark.raft, pytest.mark.component("fwupgrade"), pytest.mark.L1]
 
@@ -121,9 +121,13 @@ _DOWNLOAD_STATUS_DOMAIN = {0, *range(1, 101), *range(400, 408), 500}
 
 def _hal(raft_env, api, payload=None, *, output_pointer=None, parameters=None,
          timeout_seconds=None):
+    # An explicit per-call budget marks a long-running call (download, install). The CLI
+    # timing out on those is expected (see configs/fwupgrade_settings.py), not a lost backend,
+    # so the framework's infrastructure recovery is disabled for them.
     return run(COMPONENT, raft_env, f"fwupgrade_hal_{api}", payload,
                output_pointer=output_pointer, parameters=parameters,
-               timeout_seconds=timeout_seconds)
+               timeout_seconds=timeout_seconds,
+               infra_recovery=timeout_seconds is None)
 
 
 def _hal_reboot(raft_env, api, recovery, payload=None, reprovision=None,
@@ -134,7 +138,7 @@ def _hal_reboot(raft_env, api, recovery, payload=None, reprovision=None,
     never talk to a DUT that is still rebooting. See execution.run_reboot. Pass
     reprovision (factory_reset_recovery) for destructive resets.
 
-    The recovery window is the extended one from configs/long_timing.py: a reboot
+    The recovery window is the extended one from configs/fwupgrade_settings.py: a reboot
     (and a download still running after the call's own wait) is slow on a real DUT.
     """
     return run_reboot(COMPONENT, raft_env, f"fwupgrade_hal_{api}", payload,
@@ -154,7 +158,7 @@ def _download(raft_env):
 
     A real download takes about 10 minutes, longer than one CLI call may wait, so the
     call may come back unanswered while the DUT is still downloading; see
-    _finish_download. The wait values live in configs/long_timing.py.
+    _finish_download. The wait values live in configs/fwupgrade_settings.py.
     """
     return _hal(raft_env, "download", timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
 
@@ -515,6 +519,6 @@ def test_10_fwupgrade_download_install(
         # synchronous install occupies the dispatcher. Use the extended per-call wait so
         # the expected status -1 is observed instead of a CLI disconnect.
         result = run(COMPONENT, raft_env, api_name, _json(url=url),
-                     timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+                     timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS,
+                     infra_recovery=False)
         _verify(result, case_type, expected_status, f"url={url!r:.60}")
-

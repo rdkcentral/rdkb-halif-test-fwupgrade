@@ -14,10 +14,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Extended wait periods for the slow firmware cases (download and reboot) only.
+"""FWUpgrade-owned defaults, registration and slow-case timing for the shared controller.
+
+Discovered by framework.core.configuration.create_settings (configs/*_settings.py).
+Environment overrides handled by make_component: FWUPGRADE_VL_DUT_CLI,
+FWUPGRADE_VL_DUT_SERVER, FWUPGRADE_VL_SOCKET_PATH and FWUPGRADE_VL_SERVER.
+
+Timing section: extended wait periods for the slow firmware cases (download and reboot).
 
 The shared CLI / framework limit a single call to 300 s (cli/vl_generic.h and
-framework/execution.py are generic and shared by other components, so they are not
+framework/raft/execution.py are generic and shared by other components, so they are not
 changed). A real firmware download takes about 10 minutes and a reboot is slow as well,
 so these cases wait longer by repeating bounded calls:
 
@@ -27,13 +33,41 @@ so these cases wait longer by repeating bounded calls:
   download on the single-threaded dispatcher) until the download completes;
 * reboot waits use the longer recovery window below (passed to execution.run_reboot).
 
-Only timing values and the waiting loop live here. Edit the constants to tune.
+Only timing values and the waiting loop live in the timing section. Edit the constants
+to tune. Do not define names starting with ``pytest_`` in this module: discovery would
+register it as a pytest plugin.
 """
 import re
 import time
 
-from framework.execution import MAX_COMMAND_TIMEOUT_SECONDS, run
-from framework.reporting import emit
+from framework.core.configuration import make_component
+from framework.raft.execution import MAX_COMMAND_TIMEOUT_SECONDS, run
+from framework.reports.reporting import emit
+
+
+def create_component(controller_root):
+    return make_component(
+        "fwupgrade", controller_root,
+        selector="--fwupgrade-api",
+        magic=0x464c5631,
+        # fwupgrade_hal_get_download_status always returns status 0, so it is a safe
+        # readiness probe on an unconfigured DUT (the URL/interface GETs return -1).
+        readiness_api="fwupgrade_hal_get_download_status",
+        # DUT packaging defaults apply: CLI /usr/bin/fwupgrade_cli, server
+        # /usr/bin/fwupgrade_vl and socket /tmp/fwupgrade_vl-run.sock. Pass cli= only
+        # if a DUT image installs the CLI under another name, or set the
+        # FWUPGRADE_VL_DUT_CLI environment override.
+        # sensitive_output maps an API name to the response fields that carry secrets
+        # (or "*" for every field except status), e.g. {"<api>": ["value"]}. Those fields
+        # are masked in events, console output and reports. No FWUpgrade API returns a
+        # credential today; declare any that does (e.g. a vendor HAL) here.
+        options={"sensitive_output": {}},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Slow-case timing (download / reboot)
+# ---------------------------------------------------------------------------
 
 # Per-call budget for the download call / each status poll. The shared limit is 300 s,
 # so this is the largest value the generic code accepts.
@@ -122,7 +156,7 @@ def wait_for_download_completion(component, raft_env, *,
                 f"observed statuses {observed}")
         budget = min(call_timeout_seconds, max(MIN_POLL_BUDGET_SECONDS, remaining))
         result = run(component, raft_env, "fwupgrade_hal_get_download_status",
-                     timeout_seconds=budget)
+                     timeout_seconds=budget, infra_recovery=False)
         if answered(result):
             api_status = int(_API_STATUS.search(result["output"]).group(1))
             assert api_status == 0, f"get_download_status failed with status {api_status}"
@@ -141,4 +175,3 @@ def wait_for_download_completion(component, raft_env, *,
         else:
             emit("DOWNLOAD", "download still running (status poll queued behind it); "
                  "waiting", "waiting")
-
