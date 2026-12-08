@@ -158,9 +158,16 @@ def _download(raft_env):
 
     A real download takes about 10 minutes, longer than one CLI call may wait, so the
     call may come back unanswered while the DUT is still downloading; see
-    _finish_download. The wait values live in configs/fwupgrade_settings.py.
+    _finish_download. An asynchronous HAL may also answer status 0 (RETURN_OK) while the
+    transfer is still active, so after a successful response this waits for download
+    status 100; callers (and the next interface case) then never overlap a running
+    download and reboot_ready is not 2. A rejected request (status != 0) returns at once.
+    The wait values live in configs/fwupgrade_settings.py.
     """
-    return _hal(raft_env, "download", timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+    result = _hal(raft_env, "download", timeout_seconds=DOWNLOAD_CALL_TIMEOUT_SECONDS)
+    if answered(result) and field(result["output"], "status") == 0:
+        wait_for_download_completion(COMPONENT, raft_env)
+    return result
 
 
 def _finish_download(raft_env, result):
@@ -369,6 +376,8 @@ def test_05_fwupgrade_download(raft_env, download_fixture, case_type, expected_s
     _configure_download(raft_env, download_fixture)
     result = _download(raft_env)
     if answered(result):
+        # _download has already waited for status 100 after an accepted request, so
+        # the next interface case starts only after this transfer finished.
         _verify(result, case_type, expected_status, "download after configuration")
     else:
         # The CLI wait expired while the download was still running on the DUT;

@@ -4,7 +4,7 @@
 
 This manual explains how to set up and run the RDK-B firmware-upgrade (`fwupgrade`)
 HAL test component. The component provides L1 (per-API) and L2 (end-to-end
-scenario) test coverage for the following HAL APIs:
+scenario) test coverage for the fwupgrade HAL APIs:
 
 - `fwupgrade_hal_set_download_url` / `fwupgrade_hal_get_download_url`
 - `fwupgrade_hal_set_download_interface` / `fwupgrade_hal_get_download_interface`
@@ -15,8 +15,10 @@ scenario) test coverage for the following HAL APIs:
 - `fwupgrade_hal_update_and_factoryreset`
 - `fwupgrade_hal_download_install`
 
-By default the tests run against a bundled stand-in HAL
-(`dispatcher/src/fwupgrade_hal.c`). A vendor `libfwupgrade_hal.so` can be tested
+The controller (this repository, running Python RAFT) always drives a **remote
+DUT** over SSH (HUB6 layout). The HAL under test is the one installed on the
+DUT. When the repository is built as-is, that HAL is the bundled stand-in
+(`dispatcher/src/fwupgrade_hal.c`); a vendor `libfwupgrade_hal.so` can be tested
 instead (see [section 4](#4-build-the-native-applications)).
 
 ## 2. Directory overview
@@ -25,27 +27,28 @@ instead (see [section 4](#4-build-the-native-applications)).
 |---|---|
 | `run_tests.py` | Main Python test-runner entry point |
 | `build.sh` | Creates `.venv`, obtains Python RAFT, and installs Python dependencies |
-| `CMakeLists.txt` | Builds `vl_cli`, the `fwupgrade_vl` server, and the stand-in HAL library |
-| `pytest.ini` | Pytest configuration and registered markers (`profile`, `hal_case`, `L1`, `L2`, `L3`, ...) |
+| `requirements-test.txt` | Controller Python dependencies (`pytest` and the RAFT requirements) |
+| `CMakeLists.txt` | Builds the CLI (`fwupgrade_cli`), the `fwupgrade_vl` server, and the stand-in HAL library |
+| `pytest.ini` | Pytest configuration and registered markers (`profile`, `hal_case`, `dut_write`, `L1`, `L2`, `L3`, ...) |
 | `configs/fwupgrade_settings.py` | Registers the `fwupgrade` component (executables, socket path, profile) and holds the long-running download/reboot timing helpers |
 | `configs/fwupgrade_hal.json` | Default profile with profile-driven cases, the download fixture, L2 scenario inputs, and timing sections |
-| `configs/device.yml` | RAFT device configuration |
-| `configs/rack.yml`, `configs/rack1.yml` | RAFT rack configurations (DUT address and console) |
-| `tests/conftest.py` | Loads the shared controller and pytest plugins |
-| `tests/L1/test_fwupgrade_apis.py` | L1 test cases, one test function per HAL API |
-| `tests/L2/test_fwupgrade_l2_scenerios.py` | L2 firmware-upgrade scenarios (success, failure statuses, reboot, concurrency) |
-| `tests/L3/` | Reserved for L3 tests (currently empty) |
-| `cli/fwupgrade_vl_cli.c`, `cli/vl_generic.h` | Virtual-lab command-line client (`vl_cli`) |
+| `configs/device.yml`, `configs/device1.yml` | RAFT device configuration |
+| `configs/rack.example.yml` | Committable template of the DUT rack configuration |
+| `configs/rack.yml`, `configs/rack1.yml` | RAFT rack configurations (DUT address and console); keep credentials local |
+| `tests/conftest.py` | Loads the shared controller and pytest plugins; adds `--allow-dut-state-changes` and `--service-stop-script`; applies the `dut_write` gating |
+| `tests/L1/fwupgrade/test_fwupgrade_l1.py` | L1 test cases, one test function per HAL API |
+| `tests/L2/fwupgrade/test_fwupgrade_l2.py` | L2 firmware-upgrade scenarios (success, failure statuses, reboot, concurrency) |
+| `tests/RAFT_TEST/` | DUT connectivity and information checks |
+| `cli/fwupgrade_vl_cli.c`, `cli/vl_generic.h` | Virtual-lab command-line client (`fwupgrade_cli`, CMake target `vl_cli`) |
 | `dispatcher/src/fwupgrade_vl_main.c` | Shared CLI/server component descriptor and server entry point |
 | `dispatcher/src/vl_server.c` | Unix-socket server implementation |
 | `dispatcher/src/vl_transport.c` | Transport implementation shared by CLI and server |
 | `dispatcher/src/fwupgradehal_apis.c` | fwupgrade HAL command and JSON dispatch adapter |
 | `dispatcher/src/fwupgrade_hal.c` | Stand-in fwupgrade HAL library implementation |
 | `dispatcher/include/` | `fwupgradehal_apis.h`, `fwupgrade_hal.h`, `vl_common.h` |
-| `framework/` | Reusable runner: `core/` (settings, selection), `dut/` (runner, backend control), `raft/` (RAFT bridge and execution), `reports/` (report generation), `misc/` |
-| `bin/run.sh` | Legacy `hal_test` launcher |
+| `framework/` | Reusable runner: `core/` (settings, selection, DUT backend preparation), `dut/` (runner, backend control), `raft/` (RAFT bridge and execution), `reports/` (report generation), `misc/` (service-stop helper) |
 | `third_party/python_raft` | Python RAFT (cloned by `build.sh`) |
-| `build-run/` | CMake build output (`vl_cli`, `fwupgrade_vl`, `libfwupgrade_hal.so`) |
+| `build-run/` | CMake build output (`fwupgrade_cli`, `fwupgrade_vl`, `libfwupgrade_hal.so`) |
 | `logs/` | Test run reports and logs |
 
 ## 3. Initial setup
@@ -62,7 +65,7 @@ The important actions performed by `build.sh` are:
 - Verifies Git, CMake, Python, and Python version requirements (Python >= 3.10).
 - Creates `.venv` if it does not already exist.
 - Clones `third_party/python_raft` if it is absent.
-- Installs the RAFT requirements and pytest into `.venv`.
+- Installs `requirements-test.txt` (pytest and the RAFT requirements) into `.venv`.
 - Verifies that the RAFT `testController` import works.
 
 `build.sh` does not build the native C applications. It only performs Python
@@ -80,9 +83,22 @@ Prerequisites on Debian/Ubuntu (installed by an administrator):
 apt-get install -y git cmake build-essential python3-dev python3-venv
 ```
 
+Create the local rack configuration from the template and fill in the DUT
+address, SSH port, user and password:
+
+```bash
+cp configs/rack.example.yml configs/rack.yml
+```
+
+The template targets an RDK-B DUT at `192.168.0.1`, SSH port `10022`, user
+`root`, prompt `# `, with an empty password.
+
+> **Credentials:** `configs/rack.yml` holds the DUT SSH login. Never commit a
+> real password; supply valid credentials locally only.
+
 ## 4. Build the native applications
 
-Build `vl_cli`, the `fwupgrade_vl` server, and the stand-in HAL library:
+Build the CLI, the `fwupgrade_vl` server, and the stand-in HAL library:
 
 ```bash
 cmake -S . -B build-run
@@ -93,7 +109,7 @@ The build produces:
 
 | Target | Source | Purpose |
 |---|---|---|
-| `vl_cli` | `cli/fwupgrade_vl_cli.c` | Command-line client used by RAFT |
+| `fwupgrade_cli` | `cli/fwupgrade_vl_cli.c` | Command-line client used by RAFT (CMake target `vl_cli`, output name `fwupgrade_cli`) |
 | `fwupgrade_vl` | `dispatcher/src/fwupgrade_vl_main.c`, `vl_server.c`, `fwupgradehal_apis.c` | Unix-socket server that calls the HAL library |
 | `libfwupgrade_hal.so` | `dispatcher/src/fwupgrade_hal.c` | Stand-in HAL (used when no vendor library is supplied) |
 
@@ -107,13 +123,28 @@ cmake --build build-run --parallel
 
 Additional server libraries can be linked with `-DCOMMON_LIB="lib1;lib2"`.
 
+The built binaries must be installed on the DUT (or provided by the DUT
+image). The controller never starts a local server; during the pytest session
+it checks the DUT and reuses or starts `fwupgrade_vl` there. The DUT paths used
+by default are:
+
+| Item | Default path | Environment override |
+|---|---|---|
+| CLI | `/usr/bin/fwupgrade_cli` | `FWUPGRADE_VL_DUT_CLI` |
+| Server | `/usr/bin/fwupgrade_vl` | `FWUPGRADE_VL_DUT_SERVER` |
+| Socket | `/tmp/fwupgrade_vl-run.sock` | `FWUPGRADE_VL_SOCKET_PATH` |
+
+`VL_COMPONENTS=fwupgrade` restricts component discovery to this component.
+
 ## 5. Test command details
 
-`run_tests.py` requires `--mode` and a RAFT rack configuration.
+`run_tests.py` requires a RAFT rack configuration (`--config` or the
+`RAFT_CONFIG` environment variable). Arguments after a standalone `--` are
+passed to pytest. (The old `--mode` option no longer exists; backends are always
+prepared on the DUT.)
 
 | Option | Purpose |
 |---|---|
-| `--mode same-host\|remote` | **Required.** `same-host` starts and manages the backends on this host (RAFT must execute on this host); `remote` prepares the registered backends on the RAFT target automatically |
 | `--component` | Select a registered component, normally `fwupgrade` (or `all`) |
 | `--level L1\|L2\|L3\|all` | Select the requested test level (default: first level, `L1`) |
 | `--api API_NAME` | Run only tests for an exact API/profile section name |
@@ -123,70 +154,106 @@ Additional server libraries can be linked with `-DCOMMON_LIB="lib1;lib2"`.
 | `--config rack.yml` | Rack configuration file; overrides the `RAFT_CONFIG` environment variable |
 | `--console full\|status-only` | Terminal verbosity (detailed diagnostics are always saved to the report) |
 
+Pytest options added by `tests/conftest.py` (pass them after `--`):
+
+| Option | Purpose |
+|---|---|
+| `--allow-dut-state-changes` | Approve tests that change DUT state. Without it, every L1 test marked `dut_write` is skipped and the whole L2 level is skipped |
+| `--service-stop-script PATH` | Optional DUT path of a service-stop script run once before L1 tests (`sh PATH --stop`). The script must already exist on the DUT. Without it the step is skipped; for runs with no L1 tests the option is ignored with a warning |
+
+All ten fwupgrade L1 tests set the download URL or interface on the DUT and do
+not restore it afterwards, so they are marked `dut_write`. L2 scenarios
+download firmware and reboot the DUT. **Run these only on a dedicated DUT.**
+
 Selection options narrow the collected pytest cases. A case must match all
-requested filters. Unrecognized arguments are forwarded to pytest (for example
-`--collect-only`).
+requested filters. Unrecognized arguments are forwarded to pytest only after
+`--` (for example `-- --collect-only`).
 
 Run one valid L1 case:
 
 ```bash
 .venv/bin/python run_tests.py \
-  --mode same-host \
   --level L1 \
   --component fwupgrade \
   --api fwupgrade_hal_set_download_interface \
   --valid \
   --case-id 1 \
-  --config configs/rack.yml
+  --config configs/rack.yml \
+  -- --allow-dut-state-changes
 ```
 
 Run all L1 tests for one API:
 
 ```bash
 RAFT_CONFIG=$PWD/configs/rack.yml .venv/bin/python run_tests.py \
-  --mode same-host \
   --component fwupgrade \
   --level L1 \
-  --api fwupgrade_hal_get_download_status
+  --api fwupgrade_hal_get_download_status \
+  -- --allow-dut-state-changes
 ```
 
 Run the complete L1 set:
 
 ```bash
-.venv/bin/python run_tests.py --mode same-host --level L1 --config configs/rack.yml
+.venv/bin/python run_tests.py --level L1 --component fwupgrade --config configs/rack.yml \
+  -- --allow-dut-state-changes -vv
 ```
 
 Run the L2 scenarios (see [section 6.1](#61-l2-scenarios) for timing notes):
 
 ```bash
-.venv/bin/python run_tests.py --mode same-host --level L2 --component fwupgrade --config configs/rack.yml
+.venv/bin/python run_tests.py --level L2 --component fwupgrade --config configs/rack.yml \
+  -- --allow-dut-state-changes
 ```
 
-List the collected tests without running them:
+List the collected tests without running them (no DUT connection needed):
 
 ```bash
-.venv/bin/python run_tests.py --mode same-host --level all --config configs/rack.yml --collect-only
+.venv/bin/python run_tests.py --component fwupgrade --level all -- --collect-only -q
 ```
 
-> **Credentials:** `configs/rack.yml` holds the DUT SSH login. Never commit a
-> real password; supply valid credentials locally only.
+Check DUT connectivity and information only (`tests/RAFT_TEST`):
+
+```bash
+RAFT_CONFIG=$PWD/configs/rack.yml .venv/bin/python -m pytest tests/RAFT_TEST -q
+```
+
+Run with a CLI installed under a different name or path on the DUT:
+
+```bash
+RAFT_CONFIG=$PWD/configs/rack.yml \
+FWUPGRADE_VL_DUT_CLI=/usr/bin/vl_cli \
+FWUPGRADE_VL_SOCKET_PATH=/tmp/fwupgrade_vl-run.sock \
+.venv/bin/python run_tests.py --level L1 --component fwupgrade -- --allow-dut-state-changes
+```
+
+Run the L1 tests after stopping DUT services with a script that was copied to
+the DUT beforehand (stopped services are never restored automatically; keep
+independent DUT recovery access available):
+
+```bash
+.venv/bin/python run_tests.py --level L1 --component fwupgrade --config configs/rack.yml \
+  -- --allow-dut-state-changes --service-stop-script /tmp/stop_dut_services.sh
+```
 
 ## 6. Test case execution flow
 
-In same-host mode, the runner starts `fwupgrade_vl` when it is not already
-responsive. The Python HAL test case sends the API request through `python_raft`
-and `vl_cli` to `fwupgrade_vl`, then to the fwupgrade HAL library.
+During the pytest session the controller prepares the backend on the DUT: it
+reuses a responsive `fwupgrade_vl` or starts it (clearing a stale socket
+safely). The Python HAL test case sends the API request through `python_raft`
+and the DUT's `fwupgrade_cli` to `fwupgrade_vl`, then to the fwupgrade HAL
+library.
 
 ```mermaid
 sequenceDiagram
     participant Test as Python HAL test case
     participant RAFT as python_raft
-    participant CLI as vl_cli
+    participant CLI as fwupgrade_cli
     participant Server as fwupgrade_vl
     participant HAL as fwupgrade HAL library
 
     Test->>RAFT: HAL API request
-    RAFT->>CLI: Execute vl_cli
+    RAFT->>CLI: Execute fwupgrade_cli on the DUT
     CLI->>Server: Send HAL API request
     Server->>HAL: Call fwupgrade_hal_* function
     HAL-->>Server: HAL status and output values
@@ -198,17 +265,17 @@ sequenceDiagram
 In simple terms, the flow works as follows:
 
 - The Python HAL test case passes the API name and input values to `python_raft`.
-- `python_raft` executes `vl_cli` with the component, socket path, API, and payload.
-- `vl_cli` sends the request to `fwupgrade_vl` over the Unix socket.
+- `python_raft` executes `fwupgrade_cli` on the DUT with the component, socket path, API, and payload.
+- `fwupgrade_cli` sends the request to `fwupgrade_vl` over the Unix socket.
 - `fwupgrade_vl` calls the fwupgrade HAL library.
-- The HAL library returns status and output values through `fwupgrade_vl`, `vl_cli`, and `python_raft`.
+- The HAL library returns status and output values through `fwupgrade_vl`, `fwupgrade_cli`, and `python_raft`.
 - The Python HAL test case verifies the returned result.
 
 Default executable and socket locations are registered in
 `configs/fwupgrade_settings.py` (server `/usr/bin/fwupgrade_vl`, CLI
-`/usr/bin/vl_cli`, socket `/tmp/fwupgrade_vl-run.sock`) and can be overridden
-with `FWUPGRADE_VL_DUT_CLI`, `FWUPGRADE_VL_DUT_SERVER`,
-`FWUPGRADE_VL_SOCKET_PATH`, and `FWUPGRADE_VL_SERVER`.
+`/usr/bin/fwupgrade_cli`, socket `/tmp/fwupgrade_vl-run.sock`) and can be
+overridden with `FWUPGRADE_VL_DUT_CLI`, `FWUPGRADE_VL_DUT_SERVER`, and
+`FWUPGRADE_VL_SOCKET_PATH`.
 
 ### 6.1 L2 scenarios
 
@@ -243,10 +310,21 @@ Download status values: `1`..`99` progress, `100` complete, `400`-`407` and
 
 Timing and environment notes:
 
+- L2 is skipped entirely unless `--allow-dut-state-changes` is passed.
+- Each L2 test also requires the deployed VL on the DUT to list the real HAL
+  APIs the scenario calls (checked against `fwupgrade_cli --list-apis`). A
+  missing API skips the test with `API not provided by deployed VL`. L2 rows are
+  registered under the real HAL API they mainly exercise (for example
+  `fwupgrade_hal_download`), so `--api` selection works for L2 as well; the
+  scenario name is kept as `scenario` metadata in the report.
 - Success scenarios use the first valid `fwupgrade_hal_set_download_url` case
   in `configs/fwupgrade_hal.json`; failure scenarios use its `l2_scenarios`
-  section. Several `l2_scenarios` entries are **placeholders** that must be
-  replaced with real images/servers for a vendor HAL.
+  section. The valid image is `SCER11BEL_DEV_stable2_20261130132957sdy.bin`
+  under `https://rdkbuilds.duckdns.org/builds/`. The file-based failure
+  scenarios (rows 9-22) use the same URL path with a different image name;
+  the file names in `l2_scenarios` for rows 11-22 are **placeholders** that
+  must be replaced with the real image names. Rows 3-8 (URL format, host
+  resolution, unreachable server) use their own URLs.
 - The `l2_timing` section controls the download call timeout, completion
   timeout, polling interval, and failure-status timeout.
 - Reboot scenarios (27-32) wait for the backend to answer again after the DUT
@@ -254,10 +332,34 @@ Timing and environment notes:
   (`settle_seconds`, `timeout_seconds`, `poll_interval_seconds`).
   `factory_reset_recovery` can supply host/DUT commands for factory reset.
 - With the stand-in HAL, setting `FWUPGRADE_STANDIN_DOWNLOAD_SECONDS=<1..3600>`
-  in the server environment makes a download run asynchronously, so tests that
-  need an active download (25/26, 33/34) can observe progress `1..99`.
+  in the DUT server environment makes a download run asynchronously, so tests
+  that need an active download (25/26, 33/34) can observe progress `1..99`.
 - Some L2 cases also run Linux-side verification commands (for example
   `nslookup`, `ping`, `curl`) on the DUT through the RAFT console.
+
+### 6.2 Long-running downloads and troubleshooting
+
+- `fwupgrade_vl` is single-threaded and calls the HAL synchronously. A
+  `download` request therefore gets no reply until the HAL returns, and any
+  request sent meanwhile queues behind it.
+- A single `fwupgrade_cli` call is limited to 300 seconds. If the CLI gives up
+  first, the server keeps running the HAL download; the test then polls
+  `get_download_status` until the download completes or fails. The waiting
+  limits are the constants in `configs/fwupgrade_settings.py`
+  (`DOWNLOAD_COMPLETION_TIMEOUT_SECONDS`, `DOWNLOAD_POLL_INTERVAL_SECONDS`,
+  `REBOOT_RECOVERY_SECONDS`).
+- `VL exchange: Connection timed out` on stderr (exit code `1`, no `status:`
+  line) means the request was sent but the HAL did not answer in time. It is not
+  a HAL failure.
+- A framed response with `status: -1` means the HAL itself rejected or failed
+  the call. For `download`, check the configured URL/host first: the bundled
+  stand-in HAL accepts only the hosts `fwserver`,
+  `dac15cdlserver.ae.ccp.xcal.tv` and `rdkbuilds.duckdns.org`; a vendor HAL
+  applies its own rules. `fwupgrade_hal_get_download_status` reports the failure
+  code (`400`-`407`, `500`).
+- `[DUT PREP] fwupgrade: ...` lines at the start of a run show the result of
+  the backend preparation; a failure there (missing binaries, unreachable DUT,
+  bad SSH credentials) stops the tests before any case runs.
 
 ## 7. Profile-driven and static testcase flow
 
@@ -280,7 +382,7 @@ and check the result; the difference is where the case data is defined.
         "Case_ID": 1,
         "parameters": {
           "url": "https://rdkbuilds.duckdns.org/builds/",
-          "filename": "<firmware image file name>"
+          "filename": "SCER11BEL_DEV_stable2_20261130132957sdy.bin"
         }
       }
     ],
@@ -298,7 +400,7 @@ The item retains the API, `valid`/`invalid` category, and `Case_ID` as selection
 metadata.
 
 For this case, the test sends `url` and `filename` to the adapter as JSON, calls
-`fwupgrade_hal_set_download_url` through `run()`, checks the HAL status and CLI
+`fwupgrade_hal_set_download_url`, checks the HAL status and CLI
 exit code against the expected values, and reads the stored values back with
 `get_download_url`.
 
@@ -334,7 +436,8 @@ profile for them. The same component, level, API, category, and case-ID
 selection filters apply when the case has `hal_case` metadata. The selected
 test then uses its inline arguments to call the API and assert the result.
 
-L1 test functions:
+L1 test functions (`tests/L1/fwupgrade/test_fwupgrade_l1.py`), all marked
+`dut_write`:
 
 | Test | API | Case source |
 |---|---|---|
@@ -351,14 +454,16 @@ L1 test functions:
 
 ## 8. Direct VL CLI commands
 
-The server must be running (the runner starts it in same-host mode, or start
-`build-run/fwupgrade_vl` yourself). The examples below use the build output
-and the default stand-in socket.
+The server must already be running on the DUT (the test run starts it during
+backend preparation, or start `fwupgrade_vl` yourself). Run these commands in a
+shell on the DUT. The installed CLI is `/usr/bin/fwupgrade_cli` by default;
+use the full path if it is not on `PATH`. On the controller build host the same
+binary is `build-run/fwupgrade_cli`.
 
 List the fwupgrade APIs:
 
 ```bash
-build-run/vl_cli \
+fwupgrade_cli \
   --component=fwupgrade \
   --socket=/tmp/fwupgrade_vl-run.sock \
   --list-apis
@@ -367,7 +472,7 @@ build-run/vl_cli \
 Call an API with direct field arguments or a JSON payload:
 
 ```bash
-build-run/vl_cli \
+fwupgrade_cli \
   --component=fwupgrade \
   --socket=/tmp/fwupgrade_vl-run.sock \
   --api=fwupgrade_hal_set_download_interface \
@@ -375,17 +480,17 @@ build-run/vl_cli \
 ```
 
 ```bash
-build-run/vl_cli \
+fwupgrade_cli \
   --component=fwupgrade \
   --socket=/tmp/fwupgrade_vl-run.sock \
   --api=fwupgrade_hal_set_download_url \
-  --json='{"url":"https://server.example/builds/","filename":"image.bin"}'
+  --json='{"url":"https://rdkbuilds.duckdns.org/builds/","filename":"SCER11BEL_DEV_stable2_20261130132957sdy.bin"}'
 ```
 
 Call an API without input fields, using a longer timeout for long firmware operations:
 
 ```bash
-build-run/vl_cli \
+fwupgrade_cli \
   --component=fwupgrade \
   --socket=/tmp/fwupgrade_vl-run.sock \
   --api=fwupgrade_hal_get_download_status \
@@ -408,10 +513,10 @@ CLI exit codes are important:
 
 The HAL status is reported separately inside the CLI response. A CLI exit of `0`
 does not always mean that every HAL semantic check succeeded. If sending the
-request fails, `vl_cli` prints `VL request`; if the request was sent but the
-response wait fails (for example a timeout), it prints `VL exchange`. The test
-framework uses this distinction to decide whether a long-running request may
-already have reached the HAL.
+request fails, `fwupgrade_cli` prints `VL request`; if the request was sent but
+the response wait fails (for example a timeout), it prints `VL exchange`. The
+test framework uses this distinction to decide whether a long-running request
+may already have reached the HAL.
 
 ## 9. Reports and logs
 
@@ -438,3 +543,4 @@ permissions and private files are restricted.
 ## 10. License
 
 Licensed under the Apache License, Version 2.0. See `LICENSE`.
+

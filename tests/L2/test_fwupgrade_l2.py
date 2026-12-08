@@ -46,6 +46,11 @@ Inputs : success scenarios use the first valid case of fwupgrade_hal_set_downloa
          section; test_32 uses the first valid case of fwupgrade_hal_download_install.
 Timing : the optional 'l2_timing' section controls the download call timeout, the
          download+install timeout and the failure-status timeout.
+Polls  : get_download_status is read-only. A poll queued behind a blocking download may
+         time out waiting for the request-header ACK ("VL request: ...timed out") or for
+         the response ("VL exchange: ...timed out"); such polls are retried until the
+         wait deadline. The original download() keeps the strict rule: unanswered only
+         counts when the CLI reports a response timeout (the request was sent).
 
 Reboot scenarios (27, 29, 31, 32): download_reboot_now / update_and_factoryreset /
 download_install run through execution.run_reboot. A real HAL reboots the DUT and drops
@@ -83,7 +88,8 @@ from framework.raft.execution import (
     assert_equal, field, run, run_reboot, text_field,
 )
 from configs.fwupgrade_settings import (
-    MIN_POLL_BUDGET_SECONDS, answered, request_timed_out, wait_for_download_completion,
+    MIN_POLL_BUDGET_SECONDS, answered, reboot_recovery as extended_recovery,
+    request_timed_out,
 )
 from framework.reports.reporting import emit
 
@@ -98,7 +104,7 @@ REBOOT_NOT_READY = 2            # reboot_ready pValue: download still active
 
 DEFAULT_TIMING = {
     "download_call_timeout_seconds": 120,  # max time download() may block (1..300)
-    "completion_timeout_seconds": 1200,    # max time for download + install (~10 min download)
+    "completion_timeout_seconds": 600,     # max time for download + install
     "poll_interval_seconds": 2,            # delay between get_download_status calls
     "failure_status_timeout_seconds": 60,  # max time until a failure status appears
     "in_progress_timeout_seconds": 60,     # max time to observe a 1..99 status
@@ -120,6 +126,10 @@ TOOL_NOT_FOUND = 127                       # shell exit code for a missing comma
 CURL_UNREACHABLE_EXIT_CODES = (6, 7, 28)   # no resolve / no connect / timeout
 FILE_NOT_FOUND_HTTP_CODE = "404"
 REBOOT_UPTIME_MARGIN_SECONDS = 10          # slack when proving that uptime restarted
+# CLI transport timeouts of a read-only poll: no request-header ACK ("VL request") or no
+# framed response ("VL exchange") before the CLI's --timeout expired. Connect failures
+# ("Connect to VL") never match.
+POLL_TIMEOUT_OUTPUT = re.compile(r"(?m)^VL (?:request|exchange):.*timed out")
 
 
 def _first_valid_params(request, api):
@@ -252,11 +262,15 @@ def _hal_reboot(raft_env, api, recovery, payload=None, timeout_seconds=None,
                 reprovision=None):
     """Call an API that may reboot the DUT and wait for the backend to return.
 
-    A lost response is accepted only when the DUT boot id changed (see run_reboot);
-    the HAL status is then not observable.
+    The profile's 'reboot_recovery' is extended to at least the defaults of
+    configs.fwupgrade_settings.reboot_recovery, so long-running calls such as
+    download_install / update_and_factoryreset (roughly ten minutes of download plus
+    install) cannot exhaust a short recovery window while a valid operation is still
+    running. A lost response is accepted only when the DUT boot id changed (see
+    run_reboot); the HAL status is then not observable.
     """
     return run_reboot(COMPONENT, raft_env, f"fwupgrade_hal_{api}", payload,
-                      recovery=recovery, reprovision=reprovision,
+                      recovery=extended_recovery(recovery), reprovision=reprovision,
                       timeout_seconds=timeout_seconds)
 
 
@@ -496,74 +510,56 @@ def _configure_download(raft_env, url, filename, interface):
 def _download(raft_env, timing):
     """download: starts the download (the call may block for a while).
 
-    The CLI gives up after download_call_timeout_seconds (max 300 s), which is shorter
-    than a real download (~10 min). The result may therefore be unanswered; callers must
-    pass it to _settle_download_call (or handle it explicitly) instead of asserting a
-    status field directly.
+    The result is unanswered when the CLI's wait expires while the HAL is still
+    downloading; see _expect_download_started / _require_response_timeout.
     """
     return _hal(raft_env, "download", timeout_seconds=timing["download_call_timeout_seconds"])
 
 
-def _require_response_timeout(result, step):
-    """Accept an unanswered call only when the CLI timed out waiting after sending it.
+def _require_response_timeout(result, what):
+    """An unanswered original call must be a CLI response timeout (strict).
 
-    "Connect to VL" / "VL request" failures mean the request may never have reached the
-    HAL, so nothing may be inferred about a running download (a stale download_status of
-    100 from an earlier run must not satisfy the test).
+    Only "VL exchange: ...timed out" proves the request was sent and the HAL call is
+    still running. A "VL request" failure or a connect failure may mean it never reached
+    the HAL, so it fails here (the retry tolerance is for read-only polls only).
     """
     assert request_timed_out(result), (
-        f"{step} call was not answered and the CLI did not report a response timeout "
+        f"{what} was not answered and the CLI did not report a response timeout "
         f"(exit={result.get('returncode')}); the request may not have reached the HAL: "
         f"{result['output'].strip()[:200]!r}")
+    emit("DOWNLOAD", f"{what}: response timed out, the download continues on the DUT",
+         "waiting")
 
 
-def _settle_download_call(raft_env, result, timing, step="download"):
-    """Require RETURN_OK, or - after a confirmed response timeout - wait for completion.
-
-    When the download call timed out while the HAL call keeps running on the
-    single-threaded dispatcher, get_download_status is polled with bounded per-call
-    budgets (unanswered polls are repeated) until the download completes, fails or
-    completion_timeout_seconds expires.
-    """
+def _expect_download_started(result, step):
+    """download accepted: RETURN_OK, or a response timeout while the HAL keeps downloading."""
     if answered(result):
         _expect_ok(result, step)
-        return
-    _require_response_timeout(result, step)
-    emit("DOWNLOAD", f"{step}: request sent but its response timed out; the download "
-         "continues on the DUT, polling get_download_status", "waiting")
-    wait_for_download_completion(
-        COMPONENT, raft_env,
-        completion_timeout_seconds=timing["completion_timeout_seconds"],
-        call_timeout_seconds=timing["download_call_timeout_seconds"],
-        poll_interval_seconds=timing["poll_interval_seconds"])
+    else:
+        _require_response_timeout(result, step)
 
 
-def _run_download(raft_env, timing):
-    """Call download and, if its response timed out, wait until the download completes."""
-    _settle_download_call(raft_env, _download(raft_env, timing), timing)
+def _poll_download_status(raft_env, timing, deadline):
+    """One get_download_status poll; return the value, or None to poll again.
 
-
-def _wait_until_dispatcher_answers(raft_env, timing):
-    """After an unanswered download call, poll until get_download_status is answered.
-
-    Used by the failure scenarios, whose expected end state is an error status: each poll
-    has a bounded budget, unanswered polls are repeated (the dispatcher is still busy with
-    the download) and the wait is limited by completion_timeout_seconds.
+    The poll is read-only, so when the CLI times out waiting for the request-header ACK
+    ("VL request: ...timed out") or the response ("VL exchange: ...timed out") because
+    the dispatcher is still busy with a download, it is retried by the caller until its
+    own deadline. Any other unanswered outcome (e.g. connect failure) fails.
     """
-    deadline = time.monotonic() + timing["completion_timeout_seconds"]
-    while True:
-        remaining = int(deadline - time.monotonic())
-        assert remaining > 0, (
-            f"dispatcher did not answer within {timing['completion_timeout_seconds']}s "
-            "after the download call timed out")
-        budget = min(timing["download_call_timeout_seconds"],
-                     max(MIN_POLL_BUDGET_SECONDS, remaining))
-        result = _hal(raft_env, "get_download_status", timeout_seconds=budget)
-        if answered(result):
-            return
-        _require_response_timeout(result, "get_download_status")
-        emit("DOWNLOAD", "download still running (status poll queued behind it); waiting",
-             "waiting")
+    remaining = int(deadline - time.monotonic())
+    budget = max(MIN_POLL_BUDGET_SECONDS,
+                 min(timing["download_call_timeout_seconds"], remaining))
+    result = _hal(raft_env, "get_download_status", timeout_seconds=budget)
+    if answered(result):
+        _expect_ok(result, "get_download_status")
+        return field(result["output"], "download_status")
+    assert result.get("returncode") == 1 and POLL_TIMEOUT_OUTPUT.search(result["output"]), (
+        f"get_download_status was not answered (exit={result.get('returncode')}) and the "
+        f"CLI did not report a request/response timeout: {result['output'].strip()[:200]!r}")
+    emit("DOWNLOAD", "download still running (status poll queued behind it); waiting",
+         "waiting")
+    return None
 
 
 def _wait_for_completion(raft_env, timing):
@@ -575,9 +571,13 @@ def _wait_for_completion(raft_env, timing):
     deadline = started + timing["completion_timeout_seconds"]
     samples = []
     while True:
-        result = _hal(raft_env, "get_download_status")
-        _expect_ok(result, "get_download_status")
-        value = field(result["output"], "download_status")
+        value = _poll_download_status(raft_env, timing, deadline)
+        if value is None:
+            # The poll waited behind the running download; check the deadline, poll again.
+            assert time.monotonic() < deadline, (
+                f"Download/install did not complete within "
+                f"{timing['completion_timeout_seconds']}s; observed {samples}")
+            continue
         previous = samples[-1] if samples else None
         emit("PROGRESS", f"download_status={value}")
         if value == DOWNLOAD_COMPLETE:
@@ -600,9 +600,12 @@ def _wait_for_terminal_status(raft_env, timing, timeout_key):
     deadline = time.monotonic() + timing[timeout_key]
     samples = []
     while True:
-        result = _hal(raft_env, "get_download_status")
-        _expect_ok(result, "get_download_status")
-        value = field(result["output"], "download_status")
+        value = _poll_download_status(raft_env, timing, deadline)
+        if value is None:
+            assert time.monotonic() < deadline, (
+                f"download_status did not reach a final value within "
+                f"{timing[timeout_key]}s; observed {samples}")
+            continue
         emit("PROGRESS", f"download_status={value}")
         if value < 0 or value >= DOWNLOAD_COMPLETE:
             return value, samples
@@ -619,9 +622,12 @@ def _wait_for_in_progress(raft_env, timing):
     deadline = time.monotonic() + timing["in_progress_timeout_seconds"]
     interval = min(timing["poll_interval_seconds"], 0.5)
     while True:
-        result = _hal(raft_env, "get_download_status")
-        _expect_ok(result, "get_download_status")
-        value = field(result["output"], "download_status")
+        value = _poll_download_status(raft_env, timing, deadline)
+        if value is None:
+            assert time.monotonic() < deadline, (
+                f"download did not report an in-progress status within "
+                f"{timing['in_progress_timeout_seconds']}s")
+            continue
         emit("PROGRESS", f"download_status={value}")
         if 1 <= value <= 99:
             return value
@@ -652,19 +658,38 @@ def _start_background_download(raft_env, timing):
     return thread, holder
 
 
-def _finish_background_download(raft_env, thread, holder, timing):
-    """Wait for the first download() call: RETURN_OK, or a confirmed timeout then polling."""
+def _finish_background_download(thread, holder, timing):
+    """Wait for the first download() call and require RETURN_OK."""
     thread.join(timeout=timing["download_call_timeout_seconds"])
     assert not thread.is_alive(), "first download() call did not return in time"
     if "error" in holder:
         raise holder["error"]
-    _settle_download_call(raft_env, holder["result"], timing, "first download")
+    _expect_download_started(holder["result"], "first download")
+
+
+def _settle_background_download(raft_env, thread, holder, timing, best_effort):
+    """Join the background download() and wait until the HAL reports 100.
+
+    Runs from a 'finally' block so a failed assertion cannot leave the HAL downloading
+    and disturb later tests. With best_effort=True (the test body already failed) a
+    secondary error is only reported, so it does not mask the original failure.
+    Returns the observed status samples (None when best_effort swallowed an error).
+    """
+    try:
+        _finish_background_download(thread, holder, timing)
+        samples, _ = _wait_for_completion(raft_env, timing)
+        return samples
+    except Exception as exc:
+        if not best_effort:
+            raise
+        emit("CLEANUP", f"waiting for the background download failed: {exc}", "warning")
+        return None
 
 
 def _upgrade_via_interface(raft_env, params, timing, interface):
     """Successful firmware upgrade through the given interface (rows 1-2)."""
     _configure_download(raft_env, params["url"], params["filename"], interface)
-    _run_download(raft_env, timing)
+    _expect_download_started(_download(raft_env, timing), "download")
     samples, elapsed = _wait_for_completion(raft_env, timing)
     progress = [value for value in samples if 1 <= value <= 99]
     emit("DURATION", f"download+install took {elapsed:.1f}s; "
@@ -690,9 +715,6 @@ def _run_failure_scenario(raft_env, timing, scenario, interface, expected_status
                               f"CLI exit code={result['returncode']}")
     else:
         _require_response_timeout(result, "download")
-        emit("DOWNLOAD_CALL", "download response timed out; the download continues on "
-             "the DUT", "waiting")
-        _wait_until_dispatcher_answers(raft_env, timing)
     final, samples = _wait_for_terminal_status(raft_env, timing, timeout_key)
     emit("RESULT", f"final download_status={final}; observed before it={samples}")
     assert_equal(final, expected_status, "final download_status")
@@ -700,9 +722,25 @@ def _run_failure_scenario(raft_env, timing, scenario, interface, expected_status
         after(state)
 
 
-# Real VL API each scenario exercises. The framework checks the hal_case 'api' against
-# the APIs listed by the deployed VL, so it must be a real API, not a scenario name.
-SCENARIO_API = {
+# framework.core.core skips a test when the hal_case "api" (or a requires_apis name) is
+# not listed by the deployed VL, so L2 rows must name real HAL APIs there. The scenario
+# label is kept as extra hal_case metadata (reports only).
+_CONFIGURE_APIS = ("fwupgrade_hal_set_download_url", "fwupgrade_hal_set_download_interface")
+_DOWNLOAD_APIS = _CONFIGURE_APIS + ("fwupgrade_hal_download",
+                                    "fwupgrade_hal_get_download_status")
+_SCENARIO_APIS = {
+    "reboot_ready_after_download": _DOWNLOAD_APIS + ("fwupgrade_hal_reboot_ready",),
+    "reboot_ready_during_download": _DOWNLOAD_APIS + ("fwupgrade_hal_reboot_ready",),
+    "activate_upgraded_firmware": _DOWNLOAD_APIS + ("fwupgrade_hal_reboot_ready",
+                                                    "fwupgrade_hal_download_reboot_now"),
+    "repeated_reboot_requests": _DOWNLOAD_APIS + ("fwupgrade_hal_reboot_ready",
+                                                  "fwupgrade_hal_download_reboot_now"),
+    "update_and_factoryreset": _CONFIGURE_APIS + ("fwupgrade_hal_update_and_factoryreset",),
+    "download_install": ("fwupgrade_hal_download_install",),
+}
+# The API each scenario primarily exercises (hal_case api, used for --api selection).
+_PRIMARY_API = {
+    "invalid_url_format": "fwupgrade_hal_set_download_url",
     "reboot_ready_after_download": "fwupgrade_hal_reboot_ready",
     "reboot_ready_during_download": "fwupgrade_hal_reboot_ready",
     "activate_upgraded_firmware": "fwupgrade_hal_download_reboot_now",
@@ -710,16 +748,17 @@ SCENARIO_API = {
     "update_and_factoryreset": "fwupgrade_hal_update_and_factoryreset",
     "download_install": "fwupgrade_hal_download_install",
 }
-DEFAULT_SCENARIO_API = "fwupgrade_hal_download"
 
 
 def _rows(rows, scenario, case_type):
+    api = _PRIMARY_API.get(scenario, "fwupgrade_hal_download")
+    required = _SCENARIO_APIS.get(scenario, _DOWNLOAD_APIS)
     return [
         pytest.param(
             interface, id=f"row{row:02d}-{label}",
-            marks=pytest.mark.hal_case(api=SCENARIO_API.get(scenario, DEFAULT_SCENARIO_API),
-                                       case_type=case_type, case_id=1,
-                                       scenario=f"{scenario}_{label}"))
+            marks=[pytest.mark.hal_case(api=api, case_type=case_type, case_id=1,
+                                        scenario=f"{scenario}_{label}"),
+                   pytest.mark.requires_apis(*required)])
         for row, label, interface in rows
     ]
 
@@ -796,7 +835,8 @@ def test_09_fwupgrade_firmware_file_absent(raft_env, scenario_input, l2_timing,
     scenario = scenario_input("firmware_file_absent")
     _run_failure_scenario(
         raft_env, l2_timing, scenario, interface, 402,
-        before=lambda: _verify_file_absent_on_server(raft_env, linux_verify, scenario["url"]))
+        before=lambda: _verify_file_absent_on_server(
+            raft_env, linux_verify, scenario["url"].rstrip("/") + "/" + scenario["filename"]))
 
 
 @pytest.mark.feature(name="download_failure")
@@ -866,7 +906,7 @@ def test_23_fwupgrade_reboot_ready_after_download(raft_env, valid_download_url, 
     """L2 TC23/TC24: after the download completes (status 100) reboot_ready returns 1."""
     _configure_download(raft_env, valid_download_url["url"],
                         valid_download_url["filename"], interface)
-    _run_download(raft_env, l2_timing)
+    _expect_download_started(_download(raft_env, l2_timing), "download")
     samples, _ = _wait_for_completion(raft_env, l2_timing)
     assert_equal(samples[-1], DOWNLOAD_COMPLETE, "final download_status")
     _expect_reboot_ready(raft_env, REBOOT_READY)
@@ -881,14 +921,16 @@ def test_25_fwupgrade_reboot_ready_during_download(raft_env, valid_download_url,
     _configure_download(raft_env, valid_download_url["url"],
                         valid_download_url["filename"], interface)
     thread, holder = _start_background_download(raft_env, l2_timing)
+    body_failed = True
     try:
         progress = _wait_for_in_progress(raft_env, l2_timing)
         emit("PROGRESS", f"download active at {progress}%")
         _expect_reboot_ready(raft_env, REBOOT_NOT_READY)
+        body_failed = False
     finally:
-        thread.join(timeout=l2_timing["download_call_timeout_seconds"])
-    _finish_background_download(raft_env, thread, holder, l2_timing)
-    samples, _ = _wait_for_completion(raft_env, l2_timing)
+        # Also after an assertion failure: let the HAL finish before the next test.
+        samples = _settle_background_download(raft_env, thread, holder, l2_timing,
+                                              best_effort=body_failed)
     assert_equal(samples[-1], DOWNLOAD_COMPLETE, "final download_status")
 
 
@@ -906,7 +948,7 @@ def test_27_fwupgrade_activate_upgraded_firmware(raft_env, valid_download_url, l
     """
     _configure_download(raft_env, valid_download_url["url"],
                         valid_download_url["filename"], interface)
-    _run_download(raft_env, l2_timing)
+    _expect_download_started(_download(raft_env, l2_timing), "download")
     samples, _ = _wait_for_completion(raft_env, l2_timing)
     assert_equal(samples[-1], DOWNLOAD_COMPLETE, "final download_status")
     _expect_reboot_ready(raft_env, REBOOT_READY)
@@ -927,7 +969,7 @@ def test_29_fwupgrade_repeated_reboot_requests(raft_env, valid_download_url, l2_
     """L2 TC29/TC30: first download_reboot_now returns RETURN_OK, the second RETURN_ERR."""
     _configure_download(raft_env, valid_download_url["url"],
                         valid_download_url["filename"], interface)
-    _run_download(raft_env, l2_timing)
+    _expect_download_started(_download(raft_env, l2_timing), "download")
     samples, _ = _wait_for_completion(raft_env, l2_timing)
     assert_equal(samples[-1], DOWNLOAD_COMPLETE, "final download_status")
     _expect_reboot_ready(raft_env, REBOOT_READY)
@@ -1002,13 +1044,14 @@ def test_33_fwupgrade_concurrent_download(raft_env, valid_download_url, l2_timin
     _configure_download(raft_env, valid_download_url["url"],
                         valid_download_url["filename"], interface)
     thread, holder = _start_background_download(raft_env, l2_timing)
+    body_failed = True
     try:
         progress = _wait_for_in_progress(raft_env, l2_timing)
         emit("PROGRESS", f"first download active at {progress}%")
         _expect_err(_download(raft_env, l2_timing), "second download")
+        body_failed = False
     finally:
-        thread.join(timeout=l2_timing["download_call_timeout_seconds"])
-    _finish_background_download(raft_env, thread, holder, l2_timing)
-    samples, _ = _wait_for_completion(raft_env, l2_timing)
+        # Also after an assertion failure: let the HAL finish before the next test.
+        samples = _settle_background_download(raft_env, thread, holder, l2_timing,
+                                              best_effort=body_failed)
     assert_equal(samples[-1], DOWNLOAD_COMPLETE, "final download_status")
-

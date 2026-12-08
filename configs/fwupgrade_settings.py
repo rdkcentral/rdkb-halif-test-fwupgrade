@@ -18,7 +18,7 @@
 
 Discovered by framework.core.configuration.create_settings (configs/*_settings.py).
 Environment overrides handled by make_component: FWUPGRADE_VL_DUT_CLI,
-FWUPGRADE_VL_DUT_SERVER, FWUPGRADE_VL_SOCKET_PATH and FWUPGRADE_VL_SERVER.
+FWUPGRADE_VL_DUT_SERVER and FWUPGRADE_VL_SOCKET_PATH.
 
 Timing section: extended wait periods for the slow firmware cases (download and reboot).
 
@@ -145,7 +145,9 @@ def wait_for_download_completion(component, raft_env, *,
 
     Used after the test's download call did not return in time. Each poll is one bounded
     CLI call; an unanswered poll (CLI wait expired while the dispatcher is still busy
-    downloading) is simply repeated. Raises AssertionError if the HAL reports a failure
+    downloading) is simply repeated. Every poll, answered or not, is followed by
+    poll_interval_seconds, so a CLI that fails immediately (e.g. the server socket
+    disappeared) cannot spin. Raises AssertionError if the HAL reports a failure
     status or the download does not complete within completion_timeout_seconds.
     """
     started = time.monotonic()
@@ -174,7 +176,9 @@ def wait_for_download_completion(component, raft_env, *,
                 return elapsed
             assert status not in DOWNLOAD_FAILED, (
                 f"download failed with status {status}; observed statuses {observed}")
-            time.sleep(poll_interval_seconds)
         else:
             emit("DOWNLOAD", "download still running (status poll queued behind it); "
                  "waiting", "waiting")
+        # Pause after unanswered polls too: an immediate CLI failure must not busy-loop.
+        time.sleep(poll_interval_seconds)
+

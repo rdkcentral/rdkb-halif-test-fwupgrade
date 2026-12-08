@@ -144,7 +144,13 @@ test -n "$NM_TOOL" || NM_TOOL=$NM
 AS_IF([test -z "$NM_TOOL" || test "$NM_TOOL" = :],
     [AC_MSG_ERROR([firmware HAL export validation requires NM_TOOL or NM])])
 vts_library_arg=$(vts_quote "$FWUPGRADE_HAL_LIB")
-vts_exports=$(eval "$NM_TOOL -D --defined-only $vts_library_arg" 2>/dev/null) ||
+# GNU nm -D succeeds without listing any symbol for a static archive (it has no
+# dynamic symbol table), so the -g fallback would never run. Use -g for .a inputs.
+case "$FWUPGRADE_HAL_LIB" in
+    *.a) vts_nm_flags="-g" ;;
+    *) vts_nm_flags="-D" ;;
+esac
+vts_exports=$(eval "$NM_TOOL $vts_nm_flags --defined-only $vts_library_arg" 2>/dev/null) ||
     vts_exports=$(eval "$NM_TOOL -g --defined-only $vts_library_arg" 2>/dev/null) ||
     AC_MSG_ERROR([cannot inspect BSP firmware HAL exports with NM_TOOL])
 vts_export_names=$(printf '%s\n' "$vts_exports" | awk '{print $NF}' | sed 's/@.*//')
@@ -161,4 +167,3 @@ AC_SUBST([FWUPGRADE_HAL_LIBS])
 AC_SUBST([FWUPGRADE_SERVER_DEFINITIONS])
 AC_CONFIG_FILES([Makefile])
 AC_OUTPUT
- 
