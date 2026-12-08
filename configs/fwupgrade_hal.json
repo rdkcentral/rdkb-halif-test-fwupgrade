@@ -26,13 +26,13 @@
     "invalid_url_format": {"url": "https:///image.wic", "filename": "image.wic"},
     "hostname_resolution_failure": {"url": "https://invalid-fw-server/image.wic", "filename": "image.wic"},
     "http_server_unreachable": {"url": "https://192.168.100.250/firmware/image.wic", "filename": "image.wic"},
-    "firmware_file_absent": {"url": "https://fwserver/firmware/missing_image.wic", "filename": "missing_image.wic"},
-    "hw_type_mismatch": {"url": "https://fwserver/firmware/hw_type_mismatch_image.wic", "filename": "hw_type_mismatch_image.wic", "note": "placeholder: image built for another hardware type"},
-    "hw_mask_mismatch": {"url": "https://fwserver/firmware/hw_mask_mismatch_image.wic", "filename": "hw_mask_mismatch_image.wic", "note": "placeholder: image with a mismatching hardware mask"},
-    "firmware_downgrade": {"url": "https://fwserver/firmware/older_revision_image.wic", "filename": "older_revision_image.wic", "note": "placeholder: image with a lower revision than the running firmware"},
-    "corrupted_image_header": {"url": "https://fwserver/firmware/corrupted_header_image.wic", "filename": "corrupted_header_image.wic", "note": "placeholder: image with a corrupted header"},
-    "invalid_cvc_signature": {"url": "https://fwserver/firmware/invalid_cvc_image.wic", "filename": "invalid_cvc_image.wic", "note": "placeholder: image with an invalid CVC signature"},
-    "network_interruption": {"url": "https://fwserver/firmware/large_image.wic", "filename": "large_image.wic", "note": "placeholder: valid image on a server/path where the transfer is interrupted"}
+    "firmware_file_absent": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_missing_image.bin", "note": "file name that does not exist in the builds path (server returns 404)"},
+    "hw_type_mismatch": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_hw_type_mismatch.bin", "note": "placeholder name: replace with the image built for another hardware type, in the same builds path"},
+    "hw_mask_mismatch": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_hw_mask_mismatch.bin", "note": "placeholder name: replace with the image with a mismatching hardware mask, in the same builds path"},
+    "firmware_downgrade": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_older_revision.bin", "note": "placeholder name: replace with the image with a lower revision than the running firmware, in the same builds path"},
+    "corrupted_image_header": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_corrupted_header.bin", "note": "placeholder name: replace with the image with a corrupted header, in the same builds path"},
+    "invalid_cvc_signature": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_invalid_cvc.bin", "note": "placeholder name: replace with the image with an invalid CVC signature, in the same builds path"},
+    "network_interruption": {"url": "https://rdkbuilds.duckdns.org/builds/", "filename": "SCER11BEL_DEV_large_image.bin", "note": "placeholder name: replace with a valid image whose transfer is interrupted, in the same builds path"}
   },
   "fwupgrade_hal_set_download_url": {
     "columns": ["url", "filename"],

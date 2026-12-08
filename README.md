@@ -16,10 +16,10 @@ scenario) test coverage for the fwupgrade HAL APIs:
 - `fwupgrade_hal_download_install`
 
 The controller (this repository, running Python RAFT) always drives a **remote
-DUT** over SSH (HUB6 layout). The HAL under test is the one installed on the
-DUT. When the repository is built as-is, that HAL is the bundled stand-in
-(`dispatcher/src/fwupgrade_hal.c`); a vendor `libfwupgrade_hal.so` can be tested
-instead (see [section 4](#4-build-the-native-applications)).
+DUT** over SSH (HUB6 layout). The HAL under test is the platform
+`libfwupgrade_hal.so` installed on the DUT. The DUT-side programs
+(`fwupgrade_cli` and `fwupgrade_vl`) are not built from this repository; they
+come with the DUT image (see [section 4](#4-dut-side-applications)).
 
 ## 2. Directory overview
 
@@ -28,7 +28,6 @@ instead (see [section 4](#4-build-the-native-applications)).
 | `run_tests.py` | Main Python test-runner entry point |
 | `build.sh` | Creates `.venv`, obtains Python RAFT, and installs Python dependencies |
 | `requirements-test.txt` | Controller Python dependencies (`pytest` and the RAFT requirements) |
-| `CMakeLists.txt` | Builds the CLI (`fwupgrade_cli`), the `fwupgrade_vl` server, and the stand-in HAL library |
 | `pytest.ini` | Pytest configuration and registered markers (`profile`, `hal_case`, `dut_write`, `L1`, `L2`, `L3`, ...) |
 | `configs/fwupgrade_settings.py` | Registers the `fwupgrade` component (executables, socket path, profile) and holds the long-running download/reboot timing helpers |
 | `configs/fwupgrade_hal.json` | Default profile with profile-driven cases, the download fixture, L2 scenario inputs, and timing sections |
@@ -39,16 +38,15 @@ instead (see [section 4](#4-build-the-native-applications)).
 | `tests/L1/fwupgrade/test_fwupgrade_l1.py` | L1 test cases, one test function per HAL API |
 | `tests/L2/fwupgrade/test_fwupgrade_l2.py` | L2 firmware-upgrade scenarios (success, failure statuses, reboot, concurrency) |
 | `tests/RAFT_TEST/` | DUT connectivity and information checks |
-| `cli/fwupgrade_vl_cli.c`, `cli/vl_generic.h` | Virtual-lab command-line client (`fwupgrade_cli`, CMake target `vl_cli`) |
+| `cli/fwupgrade_vl_cli.c`, `cli/vl_generic.h` | Virtual-lab command-line client (`fwupgrade_cli`) |
 | `dispatcher/src/fwupgrade_vl_main.c` | Shared CLI/server component descriptor and server entry point |
 | `dispatcher/src/vl_server.c` | Unix-socket server implementation |
 | `dispatcher/src/vl_transport.c` | Transport implementation shared by CLI and server |
 | `dispatcher/src/fwupgradehal_apis.c` | fwupgrade HAL command and JSON dispatch adapter |
-| `dispatcher/src/fwupgrade_hal.c` | Stand-in fwupgrade HAL library implementation |
+| `dispatcher/src/fwupgrade_hal.c` | Stand-in fwupgrade HAL implementation (reference only; not part of the DUT image build) |
 | `dispatcher/include/` | `fwupgradehal_apis.h`, `fwupgrade_hal.h`, `vl_common.h` |
 | `framework/` | Reusable runner: `core/` (settings, selection, DUT backend preparation), `dut/` (runner, backend control), `raft/` (RAFT bridge and execution), `reports/` (report generation), `misc/` (service-stop helper) |
 | `third_party/python_raft` | Python RAFT (cloned by `build.sh`) |
-| `build-run/` | CMake build output (`fwupgrade_cli`, `fwupgrade_vl`, `libfwupgrade_hal.so`) |
 | `logs/` | Test run reports and logs |
 
 ## 3. Initial setup
@@ -62,14 +60,14 @@ bash build.sh
 The important actions performed by `build.sh` are:
 
 - Changes to the repository root.
-- Verifies Git, CMake, Python, and Python version requirements (Python >= 3.10).
+- Verifies Git and Python and the Python version requirement (Python >= 3.10).
 - Creates `.venv` if it does not already exist.
 - Clones `third_party/python_raft` if it is absent.
 - Installs `requirements-test.txt` (pytest and the RAFT requirements) into `.venv`.
 - Verifies that the RAFT `testController` import works.
 
-`build.sh` does not build the native C applications. It only performs Python
-and RAFT setup.
+`build.sh` does not build or install any DUT-side application. It only performs
+Python and RAFT setup.
 
 Activate the environment when running commands interactively:
 
@@ -80,7 +78,7 @@ source .venv/bin/activate
 Prerequisites on Debian/Ubuntu (installed by an administrator):
 
 ```bash
-apt-get install -y git cmake build-essential python3-dev python3-venv
+apt-get install -y git python3-dev python3-venv
 ```
 
 Create the local rack configuration from the template and fill in the DUT
@@ -96,37 +94,23 @@ The template targets an RDK-B DUT at `192.168.0.1`, SSH port `10022`, user
 > **Credentials:** `configs/rack.yml` holds the DUT SSH login. Never commit a
 > real password; supply valid credentials locally only.
 
-## 4. Build the native applications
+## 4. DUT-side applications
 
-Build the CLI, the `fwupgrade_vl` server, and the stand-in HAL library:
+This repository does not build the native applications. The DUT-side programs
+are provided by the DUT image, built by the BSP/Yocto integration against the
+platform's real HAL.
 
-```bash
-cmake -S . -B build-run
-cmake --build build-run --parallel
-```
-
-The build produces:
-
-| Target | Source | Purpose |
+| Program | Source in this repository | Purpose |
 |---|---|---|
-| `fwupgrade_cli` | `cli/fwupgrade_vl_cli.c` | Command-line client used by RAFT (CMake target `vl_cli`, output name `fwupgrade_cli`) |
+| `fwupgrade_cli` | `cli/fwupgrade_vl_cli.c` | Command-line client used by RAFT |
 | `fwupgrade_vl` | `dispatcher/src/fwupgrade_vl_main.c`, `vl_server.c`, `fwupgradehal_apis.c` | Unix-socket server that calls the HAL library |
-| `libfwupgrade_hal.so` | `dispatcher/src/fwupgrade_hal.c` | Stand-in HAL (used when no vendor library is supplied) |
+| `libfwupgrade_hal.so` | Provided by the BSP (not built here) | The platform HAL under test |
 
-To test a vendor HAL instead of the stand-in, pass its absolute path. CMake
-verifies that the library exports all ten `fwupgrade_hal_*` symbols:
+To test a different HAL, rebuild or update the DUT image with that HAL.
 
-```bash
-cmake -S . -B build-run -DFWUPGRADE_HAL_LIB=/absolute/path/to/libfwupgrade_hal.so
-cmake --build build-run --parallel
-```
-
-Additional server libraries can be linked with `-DCOMMON_LIB="lib1;lib2"`.
-
-The built binaries must be installed on the DUT (or provided by the DUT
-image). The controller never starts a local server; during the pytest session
-it checks the DUT and reuses or starts `fwupgrade_vl` there. The DUT paths used
-by default are:
+The controller never starts a local server and never installs binaries. During
+the pytest session it checks the DUT and reuses or starts `fwupgrade_vl` there,
+so the programs must already be present. The DUT paths used by default are:
 
 | Item | Default path | Environment override |
 |---|---|---|
@@ -134,7 +118,14 @@ by default are:
 | Server | `/usr/bin/fwupgrade_vl` | `FWUPGRADE_VL_DUT_SERVER` |
 | Socket | `/tmp/fwupgrade_vl-run.sock` | `FWUPGRADE_VL_SOCKET_PATH` |
 
-`VL_COMPONENTS=fwupgrade` restricts component discovery to this component.
+Check that the programs are installed (adjust the address/port to your rack):
+
+```bash
+ssh -p 10022 root@192.168.0.1 'ls -l /usr/bin/fwupgrade_cli /usr/bin/fwupgrade_vl'
+```
+
+`VL_COMPONENTS=fwupgrade` restricts component discovery on the controller to
+this component.
 
 ## 5. Test command details
 
@@ -457,8 +448,7 @@ L1 test functions (`tests/L1/fwupgrade/test_fwupgrade_l1.py`), all marked
 The server must already be running on the DUT (the test run starts it during
 backend preparation, or start `fwupgrade_vl` yourself). Run these commands in a
 shell on the DUT. The installed CLI is `/usr/bin/fwupgrade_cli` by default;
-use the full path if it is not on `PATH`. On the controller build host the same
-binary is `build-run/fwupgrade_cli`.
+use the full path if it is not on `PATH`.
 
 List the fwupgrade APIs:
 
